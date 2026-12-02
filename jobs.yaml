@@ -1,6 +1,6 @@
 version: 1
 jobs:
-  - id: dvf-explorer-weekly-sync
+  - id: dvf-explorer-weekly-sync@dvf_explorer
     name: DVF weekly data.gouv sync
     description: "Checks data.gouv.fr for a new version of the property-sales files (DVF) and records every added, changed or removed row in the history database."
     location: github-actions
