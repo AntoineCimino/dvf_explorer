@@ -1,7 +1,7 @@
 # Weekly sync on the VPS
 
-Status: **installed on 2026-12-21 with the timer disabled**; no secret and no publication yet. GitHub Actions remains the scheduled writer until the
-cutover below. Exactly one scheduler may be enabled at any time.
+Status: installed on 2026-12-21. The VPS timer is the only scheduler. An unchanged week has run in
+production; a new source version has not yet been published to kDrive by this job.
 
 | Item | Value |
 | --- | --- |
@@ -10,12 +10,13 @@ cutover below. Exactly one scheduler may be enabled at any time.
 | Definition | `vps_ops`: `compose/jobs/dvf-weekly-sync.yml`, `systemd/job-dvf-weekly-sync.conf` |
 | State | `/srv/vps-jobs/dvf-weekly-sync/prod/state` (UID 10030), disposable |
 | Receipt | `state/receipt.json`, contract in [run_summary.md](run_summary.md) |
-| Secret | `DVF_UPLOAD_TOKEN`, only in `/etc/vps-ops/jobs/dvf-weekly-sync/.env` |
+| Data | kDrive, through a relay started for each run: [vps_hosting.md](vps_hosting.md) |
+| Secret | None of its own; `/etc/vps-ops/jobs/dvf-weekly-sync/.env` holds only `DVF_IMAGE` |
 
-The public data host stays the durable copy. If the state directory is lost, the image's
-`source_files.csv` and the public manifest rebuild the registry. The VPS has no GitHub
+kDrive holds the durable copy. If the state directory is lost, the image's
+`source_files.csv` and the private manifest rebuild the registry. The VPS has no GitHub
 write credential, so `source_files.csv` in this repository is no longer updated
-automatically after the cutover: refresh it from the state when building a new image.
+automatically: refresh it from the state when building a new image.
 
 ## Measurements (2026-12-21, PC, 1 CPU, 1.5 GiB container, DuckDB 900 MB)
 
@@ -59,9 +60,8 @@ in Python: allow over 15 minutes per year for that comparison.
    sudo install -d -m 0755 -o 10030 -g 10030 /srv/vps-jobs/dvf-weekly-sync/prod/state
    sudo install -m 0660 -o root -g deploy /dev/null /srv/vps-jobs/dvf-weekly-sync/lock
    ```
-3. Write `DVF_IMAGE=sha256:...` and `DVF_UPLOAD_TOKEN=...` to the SOPS file
-   `secrets/dvf-weekly-sync.prod.enc.env`, then decrypt it as described in
-   `vps_ops/docs/job_migration.md`.
+3. Write `DVF_IMAGE=sha256:...` to `/etc/vps-ops/jobs/dvf-weekly-sync/.env` (root, 0600) and
+   install the relay and its Docker network ([vps_hosting.md](vps_hosting.md)).
 4. Install `compose/jobs/dvf-weekly-sync.yml` and `scripts/run_job.sh` under `/opt/vps_ops`,
    and `systemd/job-dvf-weekly-sync.conf` as
    `/etc/systemd/system/job@dvf-weekly-sync.service.d/limits.conf`.
@@ -82,35 +82,14 @@ docker run --rm --init --read-only --cap-drop ALL --user 10030:10030 --memory 15
   --seed-registry /app/source_files.csv --min-free-gib 6 --no-publish --force-year 2022
 ```
 
-Compare the MD5 of the rebuilt files with the public ETags, then delete the directory.
+Compare the MD5 of the rebuilt files with the published copy on kDrive, then delete the directory.
 
-## Cut over
+## Cutover and rollback
 
-1. Confirm that no GitHub run is active, then run
-   `sudo systemctl start job@dvf-weekly-sync.service` once. Check the receipt and the public
-   manifest. A run stops before its manifest upload if another writer changed the manifest.
-2. In one reviewed commit: remove `schedule:` from `weekly_sync.yml` and keep
-   `workflow_dispatch`; remove the `weekly-refresh-freshness` job from
-   `repository_health.yml`, which would fail nine days after the last GitHub run; and
-   replace these keys in `jobs.yaml`:
-   ```yaml
-   # Replace location, where, workflow, schedule, schedule_cron, last_run:
-   location: vps
-   vps_job: dvf-weekly-sync
-   schedule: Mondays 12:05 Europe/Paris
-   on_error_hint: "On the VPS, read journalctl -u job@dvf-weekly-sync.service. A new run resumes at the first unpublished year."
-   runbook: docs/weekly_sync_vps.md
-   ```
-3. Confirm that no GitHub run is active, enable the VPS binding in the registry, pass
-   `schedule_gate --enforce`, then `sudo systemctl enable --now job@dvf-weekly-sync.timer`.
-4. Add these arguments to the root-owned probe wrapper:
-   `--job dvf-weekly-sync=648000 --dvf-receipt /srv/vps-jobs/dvf-weekly-sync/prod/state/receipt.json`.
-5. Check that `python -m src.main check --no-email` in Dev Monitor shows one DVF row with
-   `where=vps`.
+GitHub Actions stopped on 2026-12-21: its workflow published to the former ChatGPT Site host, which
+is being closed, and was removed. The VPS timer is the only scheduler. The probe wrapper carries
+`--job dvf-weekly-sync=648000 --dvf-receipt /srv/vps-jobs/dvf-weekly-sync/prod/state/receipt.json`.
 
-## Roll back
-
-Disable the VPS timer, wait until the service and its container have stopped, and remove the
-probe arguments. Revert the
-cutover commit, including `jobs.yaml`. Start the GitHub workflow by hand if a week would be
-missed. No data is moved: both schedulers resume from the public manifest.
+To pause the job, run `sudo systemctl disable --now job@dvf-weekly-sync.timer`, wait until the
+service and its container have stopped, and remove the two probe arguments. The site keeps serving
+the data already published. There is no other scheduler to fall back to.

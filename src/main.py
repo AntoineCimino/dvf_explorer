@@ -17,7 +17,13 @@ import traceback
 
 import duckdb
 
-from src.data_host import check_manifest_preserved, fetch_manifest, read_manifest, restore_snapshot_year, upload_exports
+from src.data_host import (
+    check_manifest_preserved,
+    fetch_manifest,
+    read_manifest,
+    restore_snapshot_year,
+    upload_exports,
+)
 from src.audit import audit_snapshot, write_audit
 from src.datagouv import DATASET_API, discover_publications, download_publication
 from src.diff import compare_snapshot_files
@@ -30,6 +36,7 @@ from src.geography import (
     download_geography_publication,
 )
 from src.import_archive import collect_sources
+from src import store
 from src.parse import create_view, parse_file
 from src.receipt import RunReceipt
 from src.sources import (
@@ -289,6 +296,9 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         published = fetch_manifest(args.site_url, args.exports)
         if published:
             print(f"Loaded public data manifest with {len(published.get('years', []))} millésimes.")
+            if store.is_store(args.site_url) and not args.no_publish and \
+                    store.repair_site_manifest(args.site_url, published, args.exports):
+                print("Restored the site manifest left ahead or missing by an interrupted run.")
             if dropped := drop_unpublished_versions(args.registry, published):
                 print(f"Dropped {dropped} registry entries that were never published.")
             if recovered := merge_published_versions(args.registry, published):

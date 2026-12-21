@@ -1,7 +1,6 @@
 # Public data export contract
 
-The ChatGPT Site and future fronts consume the same files from the Site's R2
-data host. The code repository contains neither source TXT files nor generated
+The site reads these files from a private kDrive store ([vps_hosting.md](vps_hosting.md)). The code repository contains neither source TXT files nor generated
 transaction data.
 
 ## Attribution and reuse
@@ -54,11 +53,10 @@ never points to files that are still being transferred. It contains:
 
 ## Hosting protocol
 
-- Public reads: `GET` and `HEAD /api/data/<export-path>` on the Site origin.
-  The Worker serves byte ranges for Parquet and marks every response no-index.
-- Authenticated writes: `PUT /api/upload/<export-path>` with
-  `Authorization: Bearer <DVF_UPLOAD_TOKEN>`. The token is stored in Sites and
-  GitHub Actions secrets, never in source or logs.
+- Site reads: `GET` and `HEAD <site>/data/<export-path>`, with byte ranges and no-index headers.
+  Only the reduced manifest, details, geography, indicators and search files are served. Official
+  source files, row history and the full manifest are private.
+- Writes: only the weekly job, through a relay limited to the store and started for each run.
 - Refresh jobs write new versioned files first, then indicators and indexes,
   and the manifest last. They never delete prior source or detail versions.
 

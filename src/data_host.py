@@ -16,6 +16,7 @@ import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
+from src import store
 from src.receipt import RunReceipt
 
 
@@ -30,16 +31,21 @@ class _TransientUploadError(RuntimeError):
 
 
 def read_manifest(site_url: str) -> dict | None:
-    # The query string only defeats caches; the host ignores it.
-    url = f"{site_url.rstrip('/')}/api/data/manifest.json?at={time.time_ns()}"
-    request = Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
-    try:
-        with urlopen(request, timeout=30) as response:
-            manifest = json.load(response)
-    except Exception as error:
-        if getattr(error, "code", None) == 404:
+    if store.is_store(site_url):
+        manifest = store.read_manifest(site_url)
+        if manifest is None:
             return None
-        raise RuntimeError("Could not read the current public data manifest") from None
+    else:
+        # The query string only defeats caches; the host ignores it.
+        url = f"{site_url.rstrip('/')}/api/data/manifest.json?at={time.time_ns()}"
+        request = Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+        try:
+            with urlopen(request, timeout=30) as response:
+                manifest = json.load(response)
+        except Exception as error:
+            if getattr(error, "code", None) == 404:
+                return None
+            raise RuntimeError("Could not read the current public data manifest") from None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("snapshots", {}), dict):
         raise ValueError("The existing data manifest has an unsupported schema")
     return manifest
@@ -162,6 +168,8 @@ def _safe_relative(value: str) -> str:
 
 def _download_object(site_url: str, relative: str, target: Path) -> None:
     relative = _safe_relative(relative)
+    if store.is_store(site_url):
+        return store.download(site_url, relative, target)
     url = site_url.rstrip("/") + "/api/data/" + "/".join(quote(part, safe="") for part in relative.split("/"))
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.download")
@@ -222,6 +230,8 @@ def _upload_once(site_url: str, relative: str, source: Path, token: str) -> None
 
 def _upload_one(site_url: str, relative: str, source: Path, token: str) -> None:
     """Upload one file, retrying transient failures (PUT is idempotent)."""
+    if store.is_store(site_url):
+        return store.upload(site_url, relative, source)
     for attempt in range(1, UPLOAD_ATTEMPTS + 1):
         try:
             return _upload_once(site_url, relative, source, token)
@@ -240,8 +250,11 @@ def _remote_md5(site_url: str, relative: str) -> str | None:
     """MD5 of a published object, or None if absent/unknown (never raises).
 
     R2 exposes the MD5 of single-part uploads as the object ETag. Compressed JSON
-    responses carry a weak ETag with the same digest.
+    responses carry a weak ETag with the same digest. The private store has no digest,
+    so its bytes are read back; there, only a missing file gives None.
     """
+    if store.is_store(site_url):
+        return store.remote_md5(site_url, _safe_relative(relative))
     url = site_url.rstrip("/") + "/api/data/" + "/".join(quote(part, safe="") for part in _safe_relative(relative).split("/"))
     try:
         request = Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
@@ -278,7 +291,7 @@ def upload_exports(
     counters stay accurate when an upload fails part-way.
     """
     run = run or RunReceipt()
-    if not token:
+    if not token and not store.is_store(site_url):
         raise ValueError("DVF_UPLOAD_TOKEN is required to publish data exports")
     root = Path(exports_dir)
     if paths is None:

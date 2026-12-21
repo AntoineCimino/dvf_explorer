@@ -24,7 +24,7 @@ It contains status codes and counts only: no path, URL, token or exception text.
 ## Consumers
 
 - **VPS:** the `vps_ops` health probe validates the receipt and Dev Monitor renders it.
-- **GitHub Actions:** `python -m src.run_summary <receipt.json>` prints the annotations below and
+- **GitHub Actions (no longer scheduled):** `python -m src.run_summary <receipt.json>` prints the annotations below and
   always exits 0. `new_version=yes` means at least one year was published.
 
 ```

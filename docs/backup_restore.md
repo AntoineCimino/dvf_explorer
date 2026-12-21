@@ -2,7 +2,7 @@
 
 ## Backups
 
-The Site's separate data host is the durable backup for public DVF snapshots.
+The kDrive store is the durable copy of the DVF snapshots ([vps_hosting.md](vps_hosting.md)).
 Each manifest points to immutable, versioned source archives and department
 Parquet files. Later publications add versions; they do not overwrite earlier
 ones. The GitHub repository stores only `source_files.csv` metadata and code,
@@ -13,11 +13,12 @@ not raw DVF or transaction exports.
 The restore command downloads a selected snapshot's compressed source archive
 and department Parquet files into the local export and Parquet directories.
 It also downloads published row-history files for that year. The operation is
-repeatable and does not write to the public data host.
+repeatable and does not write to the store. On the VPS, run it as a unit that requires
+`dvf-store-relay.service`, with `DVF_STORE_PASSWORD` from `/run/dvf-store/env`.
 
 ```sh
 python -m src.main restore \
-  --site-url https://dvf-explorer.sci-cimino-eggrickx.chatgpt.site \
+  --site-url http://172.30.77.1:8099 \
   --year 2025 \
   --version 1 \
   --exports exports \
@@ -25,7 +26,7 @@ python -m src.main restore \
 ```
 
 `--version` selects an exact retained publication version. If it is not present
-in the public manifest, the command stops instead of silently selecting a
+in the private manifest, the command stops instead of silently selecting a
 different version. Use the same command with another year and version to
 restore additional snapshots. Keep generated Parquet and exported DVF files out
 of Git; the repository ignore rules cover the default output directories.

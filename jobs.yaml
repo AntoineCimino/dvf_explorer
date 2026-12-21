@@ -3,22 +3,17 @@ jobs:
   - id: dvf-explorer-weekly-sync@dvf_explorer
     name: DVF weekly data.gouv sync
     description: "Checks data.gouv.fr for a new version of the property-sales files (DVF) and records every added, changed or removed row in the history database."
-    location: github-actions
-    where: cloud
-    workflow: {repo: AntoineCimino/dvf_explorer, file: weekly_sync.yml}
-    schedule: Mondays 06:23 UTC
-    schedule_cron: ["23 6 * * 1"]  # GitHub cron is UTC
-    # Counters come from the run's annotations (docs/run_summary.md):
-    # "::notice title=run-summary::k=v ..." and optional "::warning title=run-alert::<reason>".
-    last_run: {source: gh}   # dev_monitor reads the run-summary / run-alert annotations (docs/run_summary.md)
-    # one week + 12h margin; non-success conclusion = ERROR.
+    location: vps
+    vps_job: dvf-weekly-sync  # the VPS probe supplies the digest row from the run receipt (docs/run_summary.md)
+    schedule: Mondays 12:05 Europe/Paris
+    # one week + 12h margin
     sanity: {max_age_hours: 180, max_run_hours: 2}
     severity: medium
     on_alert_hint: "Not urgent: the sync finished. Read the run-alert reason in the run summary; rows removed from the official source are kept in the history, so just note them."
-    on_error_hint: "Open the failed GitHub Actions run log; the next Monday run retries automatically. Do not re-run by hand unless a week of data would be missed."
-    runbook: docs/run_summary.md
+    on_error_hint: "On the VPS, read journalctl -u job@dvf-weekly-sync.service. A new run resumes at the first unpublished year."
+    runbook: docs/weekly_sync_vps.md
     owner: Repo owner
-    impact: The public fronts keep showing the previous DVF version until the next successful sync.
+    impact: The site keeps showing the previous DVF version until the next successful sync.
     counter_labels:
       new_version: New version published
       years_checked: Years checked

@@ -66,8 +66,7 @@ et attribue clairement les données à la DGFiP en renvoyant vers data.gouv.fr.
   operationally unsafe. `.github/workflows/repository_health.yml` warns at
   100 MiB and fails at 500 MiB.
 - **010 — Scheduled-job monitoring:** surface refresh failures and stale runs.
-  The daily health workflow fails if the latest weekly refresh failed or if
-  the most recent successful refresh is more than nine days old.
+  The VPS health probe reads the run receipt and Dev Monitor shows it in the daily digest.
 
 ### Sale explorer usability backlog
 
