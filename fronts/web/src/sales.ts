@@ -1,0 +1,366 @@
+/**
+ * Rules that turn DVF source rows into sales. No browser code here: see tests/sales.test.ts.
+ *
+ * DVF publishes one row per property, parcel and land use, each repeating the full price, and no
+ * sale identifier. Rows with the same date, nature, price and commune are shown as one sale.
+ * Checked on 2024 against the identifiers computed by Etalab: 0.8% of the groups merge different
+ * sales, and 1.1% of the sales are split because they cover several communes.
+ */
+
+export type Row = Record<string, unknown>;
+
+export type Unit = {
+  type: string;
+  count: number;
+  rooms: number | null;
+  surface: number | null;
+  address: string;
+  parcel: string;
+  lots: string[];
+};
+
+export type Sale = {
+  key: string;
+  rows: Row[];
+  date: string;
+  nature: string;
+  price: number | null;
+  commune: string;
+  insee: string;
+  addresses: string[];
+  label: string;
+  units: Unit[];
+  rooms: number | null;
+  surface: number | null;
+  carrez: number | null;
+  land: number | null;
+  pricePerM2: number | null;
+  latitude: number | null;
+  longitude: number | null;
+};
+
+export const SALE_FIELD_LABELS = [
+  ["no_disposition", "Disposition"],
+  ["date_mutation", "Date de mutation"],
+  ["nature_mutation", "Nature de la mutation"],
+  ["valeur_fonciere", "Valeur foncière"],
+  ["no_voie", "Numéro de voie"],
+  ["btq", "Indice de répétition"],
+  ["type_voie", "Type de voie"],
+  ["code_voie", "Code voie"],
+  ["voie", "Voie"],
+  ["code_postal", "Code postal"],
+  ["commune", "Commune"],
+  ["code_departement", "Département"],
+  ["code_commune", "Code commune"],
+  ["insee_code", "Code INSEE"],
+  ["prefixe_section", "Préfixe de section"],
+  ["section", "Section cadastrale"],
+  ["no_plan", "Numéro de plan"],
+  ["no_volume", "Numéro de volume"],
+  ["lot_1", "Lot 1"], ["carrez_1", "Surface Carrez du lot 1"],
+  ["lot_2", "Lot 2"], ["carrez_2", "Surface Carrez du lot 2"],
+  ["lot_3", "Lot 3"], ["carrez_3", "Surface Carrez du lot 3"],
+  ["lot_4", "Lot 4"], ["carrez_4", "Surface Carrez du lot 4"],
+  ["lot_5", "Lot 5"], ["carrez_5", "Surface Carrez du lot 5"],
+  ["nombre_lots", "Nombre de lots"],
+  ["code_type_local", "Code du type de local"],
+  ["type_local", "Type de local"],
+  ["surface_reelle_bati", "Surface réelle bâtie"],
+  ["nombre_pieces_principales", "Pièces principales"],
+  ["code_nature_culture", "Code nature de culture"],
+  ["nature_culture", "Nature de culture"],
+  ["nature_culture_speciale", "Nature de culture spéciale"],
+  ["surface_terrain", "Surface du terrain"],
+] as const;
+
+/** Identifies one source row. Links shared before sales were grouped use it: do not change it. */
+export const SOURCE_ROW_KEY_SQL = `sha256(to_json(struct_pack(${SALE_FIELD_LABELS.map(([key]) => `${key} := ${key}`).join(", ")})))`;
+
+// Without a price, only rows of the same address and parcel are put together.
+const NO_PRICE_SQL = "CASE WHEN valeur_fonciere IS NULL THEN concat_ws(' ', no_voie, voie, section, no_plan) END";
+const GROUP_SQL = `date_mutation, nature_mutation, valeur_fonciere, insee_code, ${NO_PRICE_SQL}`;
+export const SALE_KEY_SQL = `md5(concat_ws('|', CAST(date_mutation AS VARCHAR), coalesce(nature_mutation, ''),
+  coalesce(CAST(valeur_fonciere AS VARCHAR), ''), insee_code, coalesce(${NO_PRICE_SQL}, '')))`;
+
+const text = (value: unknown) => String(value ?? "").trim();
+const isBuilding = (type: string) => type !== "" && type !== "Dépendance";
+
+/* ---------- Labels ---------- */
+
+/** Value in the data, label on the page. */
+export const PROPERTY_TYPES: Array<[string, string]> = [
+  ["Maison", "Maison"], ["Appartement", "Appartement"], ["Dépendance", "Dépendance (cave, parking…)"],
+  ["Local industriel. commercial ou assimilé", "Local commercial ou industriel"],
+];
+export const NATURES: Array<[string, string]> = [
+  ["Vente", "Vente"], ["Vente en l'état futur d'achèvement", "Vente en l’état futur d’achèvement (VEFA)"],
+  ["Vente terrain à bâtir", "Vente de terrain à bâtir"], ["Adjudication", "Adjudication"],
+  ["Expropriation", "Expropriation"], ["Echange", "Échange"],
+];
+const FORMER_VALUES: Record<string, string> = {
+  "Local industriel, commercial ou assimilé": "Local industriel. commercial ou assimilé",
+  "Vente en l’état futur d’achèvement": "Vente en l'état futur d'achèvement",
+  "Vente de terrain à bâtir": "Vente terrain à bâtir",
+  "Échange": "Echange",
+};
+/** Links shared before the labels were separated from the data values carry the label. */
+export const currentValue = (value: string) => FORMER_VALUES[value] ?? value;
+export const natureLabel = (value: string) => NATURES.find(([key]) => key === value)?.[1] ?? value;
+
+const LAND_USES: Record<string, string> = {
+  AB: "terrain à bâtir", AG: "terrain d’agrément", B: "bois", BF: "futaie feuillue", BM: "futaie mixte",
+  BO: "oseraie", BP: "peupleraie", BR: "futaie résineuse", BS: "taillis sous futaie", BT: "taillis",
+  CA: "carrière", CH: "chemin de fer", E: "eau", J: "jardin", L: "lande", LB: "lande boisée", P: "pré",
+  PA: "pâture", PC: "pacage", PE: "pré d’embouche", PH: "herbage", PP: "pré planté", S: "sol", T: "terre",
+  TP: "terre plantée", VE: "verger", VI: "vigne",
+};
+export const landUse = (code: unknown) => LAND_USES[text(code)] ?? text(code);
+
+const STREET_TYPES: Record<string, string> = {
+  ALL: "allée", AV: "avenue", BD: "boulevard", CAMI: "cami", CHE: "chemin", CHEM: "chemin", CHS: "chaussée",
+  CITE: "cité", CLOS: "clos", COR: "corniche", COTE: "côte", COUR: "cour", CRS: "cours", CTRE: "centre", DOM: "domaine",
+  ESP: "esplanade", FG: "faubourg", GAL: "galerie", HAM: "hameau", HLM: "HLM", IMP: "impasse", LOT: "lotissement",
+  MAIL: "mail", MTE: "montée", PARC: "parc", PAS: "passage", PASS: "passage", PL: "place", PLAN: "plan",
+  PROM: "promenade", PTE: "porte", QUA: "quartier", QUAI: "quai", RES: "résidence", RLE: "ruelle",
+  RPT: "rond-point", RTE: "route", RUE: "rue", SEN: "sentier", SQ: "square", TRA: "traverse", VLA: "villa",
+  VOIE: "voie", VEN: "venelle", ZA: "ZA", ZAC: "ZAC", ZI: "ZI",
+};
+const SMALL_WORDS = new Set(["a", "au", "aux", "d", "de", "des", "du", "en", "et", "l", "la", "le", "les", "lès", "sous", "sur"]);
+
+/** "DU GENERAL LECLERC" → "du General Leclerc". The source has no accents, so none are guessed. */
+export function properCase(value: unknown, startsSentence = false) {
+  let first = startsSentence;
+  return text(value).toLowerCase().replace(/[\p{L}\p{N}]+/gu, (word) => {
+    const keep = !first && SMALL_WORDS.has(word);
+    first = false;
+    return keep || /^\d/.test(word) ? word : word[0].toUpperCase() + word.slice(1);
+  }).replace(/(^|[ -])([ld])[ '](?=[aeiouyh])/giu, "$1$2’");
+}
+
+/** "PARIS 07" → "Paris 7e". */
+export const cityName = (value: unknown) => properCase(value, true)
+  .replace(/^(Paris|Lyon|Marseille) 0?(\d+)$/, (_, city, number) => `${city} ${number}${number === "1" ? "er" : "e"}`);
+
+export function postcode(value: unknown) {
+  const code = text(value);
+  return /^\d{4}$/.test(code) ? `0${code}` : code;
+}
+
+export function street(row: Row) {
+  const type = text(row.type_voie);
+  const repeated = type === "GR" && text(row.voie).toUpperCase().startsWith("GRANDE");
+  const name = properCase(row.voie, !type || repeated);
+  return [text(row.no_voie), text(row.btq), repeated ? "" : STREET_TYPES[type] ?? type, name].filter(Boolean).join(" ");
+}
+
+export function address(row: Row) {
+  const city = [postcode(row.code_postal), cityName(row.commune)].filter(Boolean).join(" ");
+  return [street(row), city].filter(Boolean).join(", ");
+}
+
+/* ---------- Grouping ---------- */
+
+const decimal = (value: unknown) => {
+  if (value == null || text(value) === "") return null;
+  const parsed = typeof value === "number" ? value : Number(text(value).replace(/\s/g, "").replace(",", "."));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+const parcel = (row: Row) => [row.prefixe_section, row.section, row.no_plan].map(text).filter(Boolean).join(" ");
+const LOTS = [1, 2, 3, 4, 5] as const;
+const total = (values: number[]) => values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) * 100) / 100 : null;
+
+/**
+ * A property is repeated once per land use of its parcel. Two rows with the same property and the
+ * same land use are therefore two properties; with different land uses, they are the same one.
+ */
+function units(rows: Row[]): Unit[] {
+  const found = new Map<string, { row: Row; perLand: Map<string, number> }>();
+  for (const row of rows) {
+    if (!text(row.type_local)) continue;
+    const id = JSON.stringify([parcel(row), row.type_local, row.surface_reelle_bati, row.nombre_pieces_principales,
+      row.no_voie, row.btq, row.voie, ...LOTS.map((index) => row[`lot_${index}`])].map(text));
+    const land = JSON.stringify([row.nature_culture, row.nature_culture_speciale, row.surface_terrain].map(text));
+    const unit = found.get(id) ?? { row, perLand: new Map() };
+    unit.perLand.set(land, (unit.perLand.get(land) ?? 0) + 1);
+    found.set(id, unit);
+  }
+  const rank = (unit: Unit) => (isBuilding(unit.type) ? 0 : 1);
+  return [...found.values()].map(({ row, perLand }): Unit => ({
+    type: text(row.type_local),
+    count: Math.max(...perLand.values()),
+    rooms: decimal(row.nombre_pieces_principales) || null,
+    surface: decimal(row.surface_reelle_bati) || null,
+    address: address(row),
+    parcel: parcel(row),
+    lots: LOTS.map((index) => text(row[`lot_${index}`])).filter(Boolean),
+  })).sort((left, right) => rank(left) - rank(right) || (right.surface ?? 0) - (left.surface ?? 0));
+}
+
+const SHORT_TYPES: Record<string, [string, string]> = {
+  "Local industriel. commercial ou assimilé": ["Local commercial ou industriel", "locaux commerciaux ou industriels"],
+};
+function describe(list: Unit[], rows: Row[]) {
+  const counts = new Map<string, number>();
+  for (const unit of list) counts.set(unit.type, (counts.get(unit.type) ?? 0) + unit.count);
+  if (!counts.size) {
+    const uses = [...new Set(rows.map((row) => landUse(row.nature_culture)).filter(Boolean))];
+    return uses.length ? `Terrain (${uses.slice(0, 3).join(", ")}${uses.length > 3 ? "…" : ""})`
+      : text(rows[0].nature_mutation).startsWith("Vente en l'état futur") ? "Bien neuf, type non publié" : "Bien non précisé";
+  }
+  const label = [...counts].map(([type, count]) => {
+    const [one, many] = SHORT_TYPES[type] ?? [type, `${type.toLowerCase()}s`];
+    return count === 1 ? one.toLowerCase() : `${count} ${many}`;
+  }).join(" + ");
+  return label[0].toUpperCase() + label.slice(1);
+}
+
+export function buildSale(key: string, rows: Row[]): Sale {
+  const list = units(rows);
+  const buildings = list.filter((unit) => isBuilding(unit.type));
+  const buildingCount = buildings.reduce((sum, unit) => sum + unit.count, 0);
+  const lands = new Map<string, number>();
+  const carrez = new Map<string, number>();
+  for (const row of rows) {
+    const land = decimal(row.surface_terrain);
+    if (land) lands.set(JSON.stringify([parcel(row), text(row.nature_culture), text(row.nature_culture_speciale), land]), land);
+    for (const index of LOTS) {
+      const surface = decimal(row[`carrez_${index}`]);
+      if (surface) carrez.set(JSON.stringify([parcel(row), text(row[`lot_${index}`])]), surface);
+    }
+  }
+  const surface = total(buildings.flatMap((unit) => unit.surface ? [unit.surface * unit.count] : []));
+  const price = decimal(rows[0].valeur_fonciere);
+  // The address of the main property first, then the others.
+  const addresses = [...new Set([...list.map((unit) => unit.address), ...rows.map(address)])].filter(Boolean);
+  const located = rows.find((row) => decimal(row.latitude) !== null && decimal(row.longitude) !== null);
+  return {
+    key, rows, units: list, addresses, surface, price,
+    date: text(rows[0].date_mutation),
+    nature: text(rows[0].nature_mutation),
+    commune: cityName(rows[0].commune),
+    insee: text(rows[0].insee_code),
+    label: describe(list, rows),
+    rooms: total(buildings.flatMap((unit) => unit.rooms ? [unit.rooms * unit.count] : [])),
+    carrez: total([...carrez.values()]),
+    land: total([...lands.values()]),
+    // The price covers everything sold: per square metre, it only means something for one building.
+    pricePerM2: buildingCount === 1 && surface && price ? price / surface : null,
+    latitude: located ? decimal(located.latitude) : null,
+    longitude: located ? decimal(located.longitude) : null,
+  };
+}
+
+export function groupSales(rows: Row[], keys: string[]): Sale[] {
+  const byKey = new Map<string, Row[]>(keys.map((key) => [key, []]));
+  for (const row of rows) byKey.get(String(row.sale_key))?.push(row);
+  return keys.flatMap((key) => {
+    const found = byKey.get(key)!;
+    return found.length ? [buildSale(key, found)] : [];
+  });
+}
+
+/* ---------- Queries ---------- */
+
+export type SortColumn = "date_mutation" | "address" | "commune" | "nature_mutation" | "type_local"
+  | "nombre_pieces_principales" | "surface_reelle_bati" | "surface_terrain" | "valeur_fonciere" | "price_per_m2";
+export const SORTS: SortColumn[] = ["date_mutation", "address", "commune", "nature_mutation", "type_local",
+  "nombre_pieces_principales", "surface_reelle_bati", "surface_terrain", "valeur_fonciere", "price_per_m2"];
+export type Sort = { column: SortColumn; direction: "ASC" | "DESC" };
+
+/**
+ * `sale`: conditions identical for all rows of a sale. `row`: conditions one row must meet.
+ * `totals`: conditions on the totals shown in the list, `built` and `land`.
+ */
+export type Conditions = { sale: string[]; row: string[]; totals: string[] };
+
+const where = (conditions: string[]) => conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+const having = (conditions: string[]) => conditions.length ? `HAVING bool_or(${conditions.join(" AND ")})` : "";
+
+const PARCEL_SQL = "prefixe_section, section, no_plan";
+const LAND_SQL = "nature_culture, nature_culture_speciale, surface_terrain";
+const BUILDING_SQL = "coalesce(type_local, '') NOT IN ('', 'Dépendance')";
+const SIMPLE_SORTS: Partial<Record<SortColumn, string>> = {
+  date_mutation: "date_mutation",
+  nature_mutation: "nature_mutation",
+  valeur_fonciere: "valeur_fonciere",
+  commune: "min(commune)",
+  type_local: `coalesce(min(type_local) FILTER (WHERE ${BUILDING_SQL}), min(type_local))`,
+  address: "min(voie || ' ' || lpad(coalesce(no_voie, ''), 6, '0'))",
+};
+
+const LOT_SQL = "lot_1, lot_2, lot_3, lot_4, lot_5";
+const PROPERTY_SQL = `${PARCEL_SQL}, type_local, surface_reelle_bati, nombre_pieces_principales, no_voie, btq, voie, ${LOT_SQL}`;
+const MEASURES: Partial<Record<SortColumn, string>> = {
+  surface_reelle_bati: "built", nombre_pieces_principales: "rooms", surface_terrain: "land", price_per_m2: "price_per_m2",
+};
+
+/** Keys of one page of sales, or of all of them. Totals follow the same rules as `buildSale`. */
+export function pageSql(source: string, conditions: Conditions, sort: Sort, limit?: number, offset = 0) {
+  const page = limit === undefined ? "" : `LIMIT ${limit} OFFSET ${offset}`;
+  const simple = SIMPLE_SORTS[sort.column];
+  if (simple && !conditions.totals.length) {
+    return `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
+      FROM ${source} ${where(conditions.sale)} GROUP BY ${GROUP_SQL} ${having(conditions.row)}
+      ORDER BY ${simple} ${sort.direction} NULLS LAST, date_mutation DESC, sale_key ${page}`;
+  }
+  return `WITH kept AS (
+      SELECT ${SALE_KEY_SQL} AS sale_key, date_mutation, nature_mutation, valeur_fonciere, insee_code, commune, code_postal,
+        type_voie, ${PROPERTY_SQL}, ${LAND_SQL}
+      FROM ${source} ${where(conditions.sale)}),
+    matched AS (
+      SELECT sale_key, any_value(date_mutation) AS date_mutation, any_value(insee_code) AS insee_code,
+        ${simple ? (/\(/.test(simple) ? simple : `any_value(${simple})`) : "NULL"} AS simple
+      FROM kept GROUP BY sale_key ${having(conditions.row)}),
+    lands AS (
+      SELECT sale_key, sum(surface_terrain) AS land
+      FROM (SELECT DISTINCT sale_key, ${PARCEL_SQL}, ${LAND_SQL} FROM kept WHERE surface_terrain > 0) GROUP BY sale_key),
+    copies AS (
+      SELECT sale_key, any_value(valeur_fonciere) AS price, ${PROPERTY_SQL}, count(*) AS copies
+      FROM kept WHERE ${BUILDING_SQL} GROUP BY sale_key, ${PROPERTY_SQL}, ${LAND_SQL}),
+    properties AS (
+      SELECT sale_key, any_value(price) AS price, surface_reelle_bati AS surface, nombre_pieces_principales AS rooms, max(copies) AS copies
+      FROM copies GROUP BY sale_key, ${PROPERTY_SQL}),
+    buildings AS (
+      SELECT sale_key, nullif(sum(copies * surface), 0) AS built, nullif(sum(copies * rooms), 0) AS rooms,
+        CASE WHEN sum(copies) = 1 THEN nullif(any_value(price), 0) / nullif(sum(surface), 0) END AS price_per_m2
+      FROM properties GROUP BY sale_key)
+    SELECT sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
+    FROM matched LEFT JOIN lands USING (sale_key) LEFT JOIN buildings USING (sale_key) ${where(conditions.totals)}
+    ORDER BY ${MEASURES[sort.column] ?? "simple"} ${sort.direction} NULLS LAST, date_mutation DESC, sale_key ${page}`;
+}
+
+export type PageKey = { sale_key: string; insee_code: string; day: string; total?: unknown };
+
+/** Source rows of a few known sales. Their communes and dates let DuckDB skip the other files. */
+export function pageRowsSql(source: string, geography: string, conditions: Conditions, keys: PageKey[]) {
+  const list = (values: string[]) => [...new Set(values)].map((value) => `'${value.replaceAll("'", "''")}'`).join(", ");
+  const near = [`insee_code IN (${list(keys.map((key) => key.insee_code))})`,
+    `date_mutation IN (${[...new Set(keys.map((key) => key.day))].map((day) => `DATE '${day}'`).join(", ")})`];
+  return rowsSql(source, geography, { ...conditions, sale: [...conditions.sale, ...near] },
+    `SELECT unnest([${list(keys.map((key) => key.sale_key))}]) AS sale_key`);
+}
+
+/** All source rows of the sales returned by `keys`, a query with a `sale_key` column. */
+export function rowsSql(source: string, geography: string, conditions: Conditions, keys: string, withRowKey = true) {
+  const kept = `SELECT *, ${SALE_KEY_SQL} AS sale_key FROM ${source} ${where(conditions.sale)}`;
+  const sales = `(SELECT * FROM (${kept}) WHERE sale_key IN (SELECT sale_key FROM (${keys})))`;
+  const joined = geography
+    ? `SELECT sale.* EXCLUDE (latitude, longitude), coalesce(geo.latitude, sale.latitude) AS latitude,
+         coalesce(geo.longitude, sale.longitude) AS longitude
+       FROM ${sales} AS sale LEFT JOIN ${geography} AS geo
+         ON sale.date_mutation = geo.date_mutation
+         AND lpad(sale.no_disposition, 6, '0') = geo.no_disposition
+         AND lpad(sale.code_departement, 3, '0') = lpad(geo.department, 3, '0')
+         AND sale.insee_code || lpad(coalesce(nullif(sale.prefixe_section, ''), '0'), 3, '0')
+           || lpad(coalesce(sale.section, ''), 2, '0') || lpad(coalesce(sale.no_plan, ''), 4, '0') = geo.parcel_key`
+    : `SELECT * FROM ${sales}`;
+  // The export skips the row key: hashing and sorting every row is slow and it is not written.
+  return withRowKey ? `SELECT *, ${SOURCE_ROW_KEY_SQL} AS source_row_key FROM (${joined}) ORDER BY sale_key, source_row_key`
+    : `${joined} ORDER BY sale_key`;
+}
+
+/** Sale targeted by a shared link: a sale, or a source row in older links. */
+export const linkedSaleSql = (source: string, conditions: Conditions, wanted: string) =>
+  `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day FROM ${source} ${where([...conditions.sale,
+    `'${wanted.replaceAll("'", "''")}' IN (${SALE_KEY_SQL}, ${SOURCE_ROW_KEY_SQL}, mutation_key)`])} ORDER BY sale_key LIMIT 1`;
