@@ -66,6 +66,17 @@ def publish_raw_source(source: Path, exports_root: Path, *, year: int, version: 
     return relative
 
 
+def record_snapshot_source(exports_root: Path, row: dict[str, str]) -> None:
+    """Store the registry row's public provenance so the registry can be rebuilt from the manifest."""
+    manifest_path = Path(exports_root) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    provenance = {f"source_{key}": row[key] for key in ("size", "fetched_at", "origin", "url", "last_modified")}
+    for entry in [manifest["snapshots"][row["millesime"]], *manifest["snapshot_history"][row["millesime"]]]:
+        if int(entry.get("version", -1)) == int(row["version"]):
+            entry.update(provenance)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def _fetch_all(connection: duckdb.DuckDBPyConnection, query: str, parameters: list | None = None) -> list[dict[str, Any]]:
     cursor = connection.execute(query, parameters or [])
     names = [item[0] for item in cursor.description]

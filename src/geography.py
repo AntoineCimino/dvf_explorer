@@ -131,6 +131,7 @@ def build_geography_lookup(
     parquet_root: Path,
     *,
     year: int,
+    snapshot_version: int | None = None,
 ) -> dict:
     """Write unique department parcel lookups and report raw-row match coverage."""
     source_path = Path(source_path).resolve()
@@ -140,7 +141,7 @@ def build_geography_lookup(
     version_dirs = [path for path in version_dirs if path.is_dir() and path.name.partition("=")[2].isdigit()]
     if not version_dirs:
         raise FileNotFoundError(f"No parsed DVF partitions are available for {year}")
-    latest_version = max(int(path.name.partition("=")[2]) for path in version_dirs)
+    latest_version = snapshot_version or max(int(path.name.partition("=")[2]) for path in version_dirs)
     raw_glob = parquet_root / f"millesime={year}" / f"version={latest_version}" / "dept=*" / "part-00000.parquet"
     raw_files = list(parquet_root.glob(f"millesime={year}/version={latest_version}/dept=*/part-00000.parquet"))
     if not raw_files:

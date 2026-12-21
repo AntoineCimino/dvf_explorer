@@ -1,6 +1,9 @@
+import random
+
 import duckdb
 
-from src.diff import compare_versions, write_history_events
+from src.diff import compare_snapshot_files, compare_versions, write_history_events
+from src.parse import CANONICAL_COLUMNS
 
 
 def row(price, plan, city="75056"):
@@ -44,3 +47,33 @@ def test_history_is_persisted_as_versioned_parquet(tmp_path):
     ).fetchone()
     assert record[:3] == ("modified", 1, 2)
     assert '"valeur_fonciere"' in str(record[3])
+
+
+def test_file_comparison_matches_the_reference_on_duplicates_and_respelled_rows(tmp_path):
+    """Cancelling identical stored rows in SQL must not change any count."""
+    generator = random.Random(19)
+    for case in range(4):
+        old = [row(generator.choice([100, 200, 300]), generator.randint(1, 12), generator.choice(["75056", "13055"]))
+               for _ in range(120)]
+        new = [dict(item) for item in old if generator.random() > 0.15]
+        for item in generator.sample(new, 25):
+            item["valeur_fonciere"] = generator.choice(["100", "250"])
+        for item in generator.sample(new, 25):
+            item["nature_mutation"] = " VENTE "  # Same normalized row, stored differently.
+        new += [row(500, generator.randint(1, 20)) for _ in range(10)]
+        new += [dict(new[0]) for _ in range(3)]
+        roots = []
+        for name, rows in (("old", old), ("new", new)):
+            root = tmp_path / f"{case}-{name}"
+            (root / "dept=all").mkdir(parents=True)
+            connection = duckdb.connect()
+            connection.execute("CREATE TABLE t (" + ", ".join(f'"{column}" VARCHAR' for column in CANONICAL_COLUMNS) + ")")
+            connection.executemany(f"INSERT INTO t VALUES ({', '.join('?' * len(CANONICAL_COLUMNS))})",
+                                   [[item.get(column) for column in CANONICAL_COLUMNS] for item in rows])
+            connection.execute(f"COPY t TO '{root / 'dept=all' / 'part-00000.parquet'}' (FORMAT PARQUET)")
+            roots.append(root)
+        _, expected = compare_versions(old, new, previous_version=1, current_version=2)
+        target = tmp_path / f"{case}.parquet"
+        assert compare_snapshot_files(*roots, target, previous_version=1, current_version=2) == expected
+        assert duckdb.connect().execute("SELECT count(*) FROM read_parquet(?)", [str(target)]).fetchone()[0] == (
+            expected["added"] + expected["removed"] + expected["modified"])

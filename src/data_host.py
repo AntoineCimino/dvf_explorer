@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -9,9 +10,13 @@ import http.client
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
+from threading import Lock
 import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
+
+from src.receipt import RunReceipt
 
 
 USER_AGENT = "dvf-explorer/0.1 (data host client)"
@@ -24,9 +29,10 @@ class _TransientUploadError(RuntimeError):
     """Upload failure worth retrying (5xx, throttling, network drop)."""
 
 
-def fetch_manifest(site_url: str, exports_dir: Path) -> dict | None:
-    url = site_url.rstrip("/") + "/api/data/manifest.json"
-    request = Request(url, headers={"User-Agent": USER_AGENT})
+def read_manifest(site_url: str) -> dict | None:
+    # The query string only defeats caches; the host ignores it.
+    url = f"{site_url.rstrip('/')}/api/data/manifest.json?at={time.time_ns()}"
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
     try:
         with urlopen(request, timeout=30) as response:
             manifest = json.load(response)
@@ -36,6 +42,13 @@ def fetch_manifest(site_url: str, exports_dir: Path) -> dict | None:
         raise RuntimeError("Could not read the current public data manifest") from None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("snapshots", {}), dict):
         raise ValueError("The existing data manifest has an unsupported schema")
+    return manifest
+
+
+def fetch_manifest(site_url: str, exports_dir: Path) -> dict | None:
+    manifest = read_manifest(site_url)
+    if manifest is None:
+        return None
     exports_dir = Path(exports_dir)
     exports_dir.mkdir(parents=True, exist_ok=True)
     (exports_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -43,6 +56,32 @@ def fetch_manifest(site_url: str, exports_dir: Path) -> dict | None:
         if isinstance(path, str):
             _download_object(site_url, path, exports_dir / path)
     return manifest
+
+
+def check_manifest_preserved(published: dict | None, candidate: dict) -> None:
+    """Refuse a manifest that would drop anything the host already publishes."""
+    def missing(old, new, *path):
+        for key in path:
+            old, new = old.get(key) or {}, new.get(key) or {}
+        return set(old) - set(new)
+
+    published = published or {}
+    lost = [key for key in published if key not in candidate]
+    for section in ("snapshots", "kpi_files", "search_files", "departments", "geography",
+                    "snapshot_history", "geography_history"):
+        lost += [f"{section}/{key}" for key in missing(published, candidate, section)]
+    for section in ("snapshot_history", "geography_history"):
+        for year, entries in (published.get(section) or {}).items():
+            kept = {int(item["version"]) for item in (candidate.get(section) or {}).get(year, [])}
+            lost += [f"{section}/{year}" for item in entries if int(item["version"]) not in kept]
+    for section in ("snapshots", "geography"):
+        for year, entry in (published.get(section) or {}).items():
+            served = (candidate.get(section) or {}).get(year) or {}
+            if int(served.get("version", 0)) < int(entry.get("version", 0)):
+                lost.append(f"{section}/{year} version {entry['version']}")
+    lost += set(published.get("row_history") or []) - set(candidate.get("row_history") or [])
+    if lost:
+        raise ValueError(f"Refusing to publish a manifest that drops {len(lost)} published entries: {sorted(lost)[:5]}")
 
 
 def restore_snapshot_year(
@@ -89,13 +128,22 @@ def restore_snapshot_year(
                 raw_target.unlink(missing_ok=True)
                 raise ValueError(f"Restored source checksum for {year} version {version} does not match the manifest")
         restored += 1
-    for department, relative in details.items():
-        if not re.fullmatch(r"[0-9A-Za-z]{1,3}", str(department)):
-            raise ValueError("Invalid department code in public manifest")
-        _safe_relative(relative)
-        target = Path(parquet_root) / f"millesime={year}" / f"version={version}" / f"dept={department}" / "part-00000.parquet"
-        _download_object(site_url, relative, target)
-        restored += 1
+    # A version directory must be complete whenever it exists: comparisons and coverage
+    # trust it, and missing departments would be published as added or removed rows.
+    snapshot_dir = Path(parquet_root) / f"millesime={year}" / f"version={version}"
+    staging = snapshot_dir.with_name(f".restore-{version}")
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        for department, relative in details.items():
+            if not re.fullmatch(r"[0-9A-Za-z]{1,3}", str(department)):
+                raise ValueError("Invalid department code in public manifest")
+            _safe_relative(relative)
+            _download_object(site_url, relative, staging / f"dept={department}" / "part-00000.parquet")
+            restored += 1
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        staging.replace(snapshot_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     history_prefix = f"history/{year}/"
     for relative in manifest.get("row_history", []) or []:
         if isinstance(relative, str) and relative.startswith(history_prefix):
@@ -183,25 +231,33 @@ def _upload_one(site_url: str, relative: str, source: Path, token: str) -> None:
             time.sleep(UPLOAD_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
 
-def _remote_size(site_url: str, relative: str) -> int | None:
-    """Size of an already-published object, or None if absent/unknown (never raises)."""
+def _file_md5(path: Path) -> str:
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+
+
+def _remote_md5(site_url: str, relative: str) -> str | None:
+    """MD5 of a published object, or None if absent/unknown (never raises).
+
+    R2 exposes the MD5 of single-part uploads as the object ETag. Compressed JSON
+    responses carry a weak ETag with the same digest.
+    """
     url = site_url.rstrip("/") + "/api/data/" + "/".join(quote(part, safe="") for part in _safe_relative(relative).split("/"))
     try:
         request = Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
         with urlopen(request, timeout=30) as response:
-            length = response.headers.get("Content-Length")
-            return int(length) if length and response.headers.get("Content-Encoding") is None else None
+            etag = (response.headers.get("ETag") or "").removeprefix("W/").strip('"').lower()
+            return etag if re.fullmatch(r"[0-9a-f]{32}", etag) else None
     except Exception:
         return None
 
 
 def _upload_unless_published(site_url: str, relative: str, source: Path, token: str) -> bool:
-    """Upload unless the host already has an object of identical size. Returns True if uploaded.
+    """Upload unless the host already serves the same bytes. Returns True if uploaded.
 
-    Data paths are versioned and written deterministically, so equal size at the same
-    path means a previous (partially failed) run already published these bytes.
+    Only the remote MD5 is proof: a failed run may have left other bytes at this path.
     """
-    if _remote_size(site_url, relative) == source.stat().st_size:
+    if _remote_md5(site_url, relative) == _file_md5(source):
         return False
     _upload_one(site_url, relative, source, token)
     return True
@@ -213,8 +269,15 @@ def upload_exports(
     token: str,
     *,
     paths: list[str] | None = None,
+    run: RunReceipt | None = None,
+    before_manifest: Callable[[], None] | None = None,
 ) -> int:
-    """Stream changed local files; publish manifest last as the commit marker."""
+    """Stream changed local files; publish manifest last as the commit marker.
+
+    Returns the number of files sent. ``run`` is updated file by file, so its
+    counters stay accurate when an upload fails part-way.
+    """
+    run = run or RunReceipt()
     if not token:
         raise ValueError("DVF_UPLOAD_TOKEN is required to publish data exports")
     root = Path(exports_dir)
@@ -229,16 +292,33 @@ def upload_exports(
                 raise FileNotFoundError(f"Missing export file: {safe_path}")
             files.append(candidate)
     files.sort(key=lambda path: (path.name == "manifest.json", path.as_posix()))
-    data_files = [path for path in files if path.name != "manifest.json"]
     manifest_files = [path for path in files if path.name == "manifest.json"]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(
-            lambda path: _upload_unless_published(site_url, path.relative_to(root).as_posix(), path, token),
-            data_files,
-        ))
-    skipped = results.count(False)
-    if skipped:
-        print(f"Skipped {skipped} files already published with identical size.")
+    # kpis/<year> and search/<year> are overwritten in place, so they go live at once:
+    # send them last, next to the manifest, once everything else has succeeded.
+    in_place = [path for path in files if re.fullmatch(r"(kpis|search)/\d{4}\.json\.gz", path.relative_to(root).as_posix())]
+    data_files = [path for path in files if path not in {*manifest_files, *in_place}]
+    lock = Lock()
+    counts = {True: 0, False: 0}
+
+    def send(path: Path) -> None:
+        uploaded = _upload_unless_published(site_url, path.relative_to(root).as_posix(), path, token)
+        with lock:
+            counts[uploaded] += 1
+            run.add(**{"files_uploaded" if uploaded else "files_skipped": 1})
+
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        for future in [pool.submit(send, path) for path in data_files]:
+            future.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
+    if before_manifest:
+        before_manifest()
+    for path in in_place:
+        send(path)
     for path in manifest_files:
         _upload_one(site_url, path.relative_to(root).as_posix(), path, token)
-    return len(files)
+        run.add(files_uploaded=1)
+    if counts[False]:
+        print(f"Skipped {counts[False]} files already published with identical content.")
+    return counts[True] + len(manifest_files)

@@ -64,17 +64,26 @@ never points to files that are still being transferred. It contains:
 
 ## Refresh behavior
 
-The weekly job discovers resources from the data.gouv.fr dataset API and
-downloads each current transaction resource. It verifies the official resource
-checksum when supplied, then computes SHA-256 over the extracted source TXT.
-Byte-identical files are skipped. A changed file is parsed, compared with the
-previous public snapshot, exported under a new version, and added to the
-manifest. The safe `source_files.csv` registry is committed to GitHub; raw data,
-Parquet, and row history are uploaded only to the separate data host.
+The weekly job discovers resources from the data.gouv.fr dataset API. A year is skipped
+without any download when the registry row for the resource's URL and modification date is
+the version the public manifest serves. Otherwise the resource is downloaded, its official
+checksum is checked, and SHA-256 is computed over the extracted source TXT. Known bytes
+are skipped; changed bytes are parsed, compared with the previous public snapshot, and
+exported under a new version.
 
-The same weekly job discovers current DVF geolocation CSV.GZ resources from the
-official companion dataset. It verifies the published checksum and size,
-matches parcel identifiers against the current raw snapshot, reports coverage,
-and uploads immutable source and department indexes. A publication is skipped
-when its resource metadata and public manifest paths are unchanged; the job
-does not need previous exports on its ephemeral runner disk.
+Each year is published on its own, files first and manifest last, so a failed run resumes
+at the first unpublished year. A version that was never published is forgotten and its
+number reused, so public versions stay consecutive. Files the host already serves with the same MD5 (its ETag)
+are not sent again. A manifest that would drop any published year, version, history or
+geography entry is refused, and so is a run whose registry lists versions while the host
+has no manifest.
+
+`snapshots[year]` and `snapshot_history[year][]` also carry `source_url`,
+`source_last_modified`, `source_size`, `source_fetched_at` and `source_origin` for versions
+published since 2026-12. They let a lost `source_files.csv` registry be rebuilt from the
+public manifest. Raw data, Parquet and row history go only to the separate data host.
+
+The same job then checks the DVF geolocation CSV.GZ resources of the official companion
+dataset: checksum and size, parcel matching against the current snapshot (restored from
+the public host if needed), coverage, and immutable department indexes. An unchanged
+resource is skipped.

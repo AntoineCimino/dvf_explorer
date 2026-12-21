@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
+import sys
 import tempfile
+import traceback
 
-from src.data_host import fetch_manifest, restore_snapshot_year, upload_exports
+import duckdb
+
+from src.data_host import check_manifest_preserved, fetch_manifest, read_manifest, restore_snapshot_year, upload_exports
 from src.audit import audit_snapshot, write_audit
 from src.datagouv import DATASET_API, discover_publications, download_publication
 from src.diff import compare_snapshot_files
-from src.exports import generate_year_exports, publish_raw_source
+from src.exports import generate_year_exports, publish_raw_source, record_snapshot_source
 from src.geography import (
     GEOGRAPHY_DATASET_API,
     GEOGRAPHY_DATASET_URL,
@@ -24,7 +31,22 @@ from src.geography import (
 )
 from src.import_archive import collect_sources
 from src.parse import create_view, parse_file
-from src.sources import fingerprint, millesime_from_name, read_registry, register_source
+from src.receipt import RunReceipt
+from src.sources import (
+    drop_unpublished_versions,
+    fingerprint,
+    merge_published_versions,
+    millesime_from_name,
+    read_registry,
+    refresh_source_metadata,
+    register_source,
+)
+
+
+# Peak extra disk per downloaded byte, measured on 2022 and rounded up (docs/weekly_sync_vps.md).
+TRANSACTION_WORKING_RATIO = 20
+GEOGRAPHY_WORKING_RATIO = 4
+DEFAULT_ARCHIVE_BYTES = 100 * 2**20
 
 
 def ingest_file(
@@ -156,7 +178,97 @@ def _add_history_export(history_root: Path, exports_root: Path, year: int, old_v
     return relative
 
 
-def _command_sync(args) -> int:
+def _is_published(manifest: dict | None, row: dict[str, str]) -> bool:
+    """True when the public manifest serves this exact version with its complete bundle."""
+    manifest, year = manifest or {}, row["millesime"]
+    snapshot = manifest.get("snapshots", {}).get(year, {})
+    return bool(
+        int(snapshot.get("version", -1)) == int(row["version"])
+        and snapshot.get("source_sha256") == row["sha256"]
+        and snapshot.get("details") and snapshot.get("raw_source")
+        and manifest.get("kpi_files", {}).get(year) and manifest.get("search_files", {}).get(year)
+    )
+
+
+def _preference(publication) -> tuple[bool, str]:
+    """A full-year file always wins over a half-year one, then the most recent."""
+    half_year = re.search(r"[-_]s[12]\.txt$", publication.name, re.I)
+    return half_year is None, publication.last_modified
+
+
+def _is_settled(manifest: dict | None, row: dict[str, str]) -> bool:
+    """True when nothing is left to publish for this version: it is served, or a later one is."""
+    served = (manifest or {}).get("snapshots", {}).get(row["millesime"], {})
+    return _is_published(manifest, row) or int(served.get("version", 0)) > int(row["version"])
+
+
+def _is_complete_locally(args, row: dict[str, str]) -> bool:
+    manifest_path = args.exports / "manifest.json"
+    if not manifest_path.exists():
+        return False
+    manifest, year = json.loads(manifest_path.read_text(encoding="utf-8")), row["millesime"]
+    if not _is_published(manifest, row):
+        return False
+    snapshot = manifest["snapshots"][year]
+    files = [*snapshot["details"].values(), snapshot["raw_source"],
+             manifest["kpi_files"][year], manifest["search_files"][year]]
+    partitions = list((args.parquet / f"millesime={year}" / f"version={row['version']}").glob("dept=*/part-00000.parquet"))
+    return len(partitions) >= len(snapshot["details"]) and all((args.exports / path).is_file() for path in files)
+
+
+def _require_free_disk(args, publication, ratio: int) -> None:
+    """Stop before a year whose working files could push the disk below the reserve."""
+    if not args.min_free_gib:
+        return
+    needed = (publication.filesize or DEFAULT_ARCHIVE_BYTES) * ratio
+    free = shutil.disk_usage(args.exports).free
+    if free - needed < args.min_free_gib * 2**30:
+        raise RuntimeError(
+            f"Not enough disk for {publication.name}: {free / 2**30:.1f} GiB free, about "
+            f"{needed / 2**30:.1f} GiB needed above the {args.min_free_gib:g} GiB reserve"
+        )
+
+
+def _history_counts(history_file: Path) -> dict[str, int]:
+    connection = duckdb.connect()
+    try:
+        return dict(connection.execute(
+            "SELECT status, count(*) FROM read_parquet(?) GROUP BY status", [str(history_file)],
+        ).fetchall())
+    finally:
+        connection.close()
+
+
+def _publish(args, run: RunReceipt, published: dict | None, paths: list[str]) -> dict:
+    """Upload these exports, manifest last, and return the newly published manifest."""
+    manifest = json.loads((args.exports / "manifest.json").read_text(encoding="utf-8"))
+    check_manifest_preserved(published, manifest)
+
+    def confirm_unchanged() -> None:
+        if read_manifest(args.site_url) != published:
+            raise RuntimeError("The public manifest changed during this run; another writer is active")
+
+    previous_stage = run.stage
+    run.enter("upload")
+    sent = upload_exports(
+        args.exports, args.site_url, os.environ.get("DVF_UPLOAD_TOKEN", ""),
+        paths=list(dict.fromkeys([*paths, "manifest.json"])), run=run,
+        before_manifest=confirm_unchanged,
+    )
+    print(f"Uploaded {sent} export files; manifest is published last.")
+    if args.prune_published:
+        for relative in paths:
+            if "/version" in relative:  # Immutable public copies; indexes and the manifest stay.
+                (args.exports / relative).unlink(missing_ok=True)
+    run.enter(previous_stage)
+    return manifest
+
+
+def _command_sync(args, run: RunReceipt | None = None) -> int:
+    run = run or RunReceipt()
+    if args.force_year and not args.no_publish:
+        raise ValueError("--force-year rebuilds a published year and requires --no-publish")
+    run.enter("discovery")
     publications = discover_publications(args.dataset_api)
     if not publications:
         raise RuntimeError("The official dataset API returned no DVF transaction resources")
@@ -165,123 +277,120 @@ def _command_sync(args) -> int:
         for publication in publications:
             print(f"{publication.name} · {publication.filesize or 'unknown size'} bytes · updated {publication.last_modified or 'unknown'}")
         return 0
+    if args.force_year:
+        publications = [item for item in publications if item.millesime == args.force_year]
+        if not publications:
+            raise ValueError(f"No current publication for {args.force_year}")
 
-    remote_manifest = None
+    run.enter("manifest")
+    args.exports.mkdir(parents=True, exist_ok=True)
+    published = None
     if args.site_url:
-        remote_manifest = fetch_manifest(args.site_url, args.exports)
-        if remote_manifest:
-            print(f"Loaded public data manifest with {len(remote_manifest.get('years', []))} millésimes.")
+        published = fetch_manifest(args.site_url, args.exports)
+        if published:
+            print(f"Loaded public data manifest with {len(published.get('years', []))} millésimes.")
+            if dropped := drop_unpublished_versions(args.registry, published):
+                print(f"Dropped {dropped} registry entries that were never published.")
+            if recovered := merge_published_versions(args.registry, published):
+                print(f"Recovered {recovered} registry entries from the public manifest.")
+        elif read_registry(args.registry):
+            # A missing manifest would otherwise be replaced by one that lists a single year.
+            raise RuntimeError("The registry lists versions but the public host has no manifest; restore it first")
 
-    changed_years: dict[int, tuple[int, str, str]] = {}
+    newest = {}
     for publication in publications:
+        current = newest.get(publication.millesime)
+        if current is None or _preference(publication) > _preference(current):
+            newest[publication.millesime] = publication
+    changed = False
+    for publication in newest.values():
+        year = str(publication.millesime)
+        forced = args.force_year == publication.millesime
+        run.add(years_checked=1)
+        described = [
+            row for row in read_registry(args.registry)
+            if row["millesime"] == year and publication.last_modified
+            and (row["url"], row["last_modified"]) == (publication.registry_url, publication.last_modified)
+        ]
+        if not forced and any(_is_settled(published, row) for row in described):
+            run.add(years_skipped=1, years_withdrawn=not any(_is_published(published, row) for row in described))
+            print(f"Unchanged: {publication.name} (source metadata matches the published version)")
+            continue
+
+        run.enter("disk")
+        _require_free_disk(args, publication, TRANSACTION_WORKING_RATIO)
+        run.enter("download")
         source = download_publication(publication, args.raw_dir / "datagouv")
+        run.add(files_downloaded=1)
+        run.enter("processing")
         checksum, _ = fingerprint(source)
         registry = read_registry(args.registry)
         known = next((row for row in registry if row["sha256"] == checksum), None)
-        year = publication.millesime
-        local_manifest_path = args.exports / "manifest.json"
-        local_manifest = (
-            json.loads(local_manifest_path.read_text(encoding="utf-8"))
-            if local_manifest_path.exists() else {}
-        )
-        local_snapshot = local_manifest.get("snapshots", {}).get(str(year), {})
-        remote_snapshot = (remote_manifest or {}).get("snapshots", {}).get(str(year), {})
-        if known:
-            version = int(known["version"])
-            snapshot_dir = args.parquet / f"millesime={year}" / f"version={version}"
-            expected_details = local_snapshot.get("details", {})
-            local_partitions = list(snapshot_dir.glob("dept=*/part-00000.parquet"))
-            local_exports_present = bool(expected_details) and all(
-                (args.exports / relative).is_file()
-                for relative in expected_details.values()
-            )
-            local_exports_present = local_exports_present and all(
-                isinstance(path, str) and (args.exports / path).is_file()
-                for path in (
-                    local_snapshot.get("raw_source"),
-                    local_manifest.get("kpi_files", {}).get(str(year)),
-                    local_manifest.get("search_files", {}).get(str(year)),
+        if known and not forced:
+            if args.site_url:
+                unchanged = _is_settled(published, known)
+            else:
+                unchanged = _is_complete_locally(args, known)
+                if unchanged:
+                    _audit_ingested_snapshot(source, args.parquet, int(year), int(known["version"]), checksum)
+            if unchanged:
+                refresh_source_metadata(
+                    args.registry, checksum,
+                    url=publication.registry_url, last_modified=publication.last_modified,
                 )
-            )
-            local_is_complete = (
-                int(local_snapshot.get("version", -1)) == version
-                and local_snapshot.get("source_sha256") == checksum
-                and bool(expected_details)
-                and len(local_partitions) >= len(expected_details)
-                and local_exports_present
-            )
-            remote_is_current = (
-                int(remote_snapshot.get("version", -1)) == version
-                and remote_snapshot.get("source_sha256") == checksum
-            )
-            if local_is_complete:
-                _audit_ingested_snapshot(source, args.parquet, year, version, checksum)
-                if remote_is_current:
-                    print(f"Unchanged: {publication.name}")
-                else:
-                    print(f"Resuming publication: {publication.name} version {version} is ready locally.")
-                    changed_years[year] = (version, checksum, known["name"])
-                if os.environ.get("DVF_EPHEMERAL_RAW") == "1":
-                    source.unlink(missing_ok=True)
+                run.add(years_skipped=1, years_withdrawn=bool(args.site_url) and not _is_published(published, known))
+                print(f"Unchanged: {publication.name}")
+                _drop_raw(source)
                 continue
-            print(f"Resuming incomplete export: {publication.name} version {version}.")
-        else:
-            version = max(
-            (int(row["version"]) for row in registry if int(row["millesime"]) == year), default=0
-            ) + 1
-        if version > 1:
-            previous_dir = args.parquet / f"millesime={year}" / f"version={version - 1}"
-            if not previous_dir.exists():
-                if not args.site_url or not remote_manifest:
-                    raise FileNotFoundError(f"Previous snapshot for {year} is absent; a public data host is needed to restore it")
-                restored = restore_snapshot_year(
-                    args.site_url, remote_manifest, args.parquet, args.exports,
-                    year=year, version=version - 1,
-                )
-                print(f"Restored {restored} previous {year} snapshot objects for comparison.")
-        changed, version, events = ingest_file(
+            print(f"Resuming incomplete publication: {publication.name} version {known['version']}.")
+        version = int(known["version"]) if known else max(
+            (int(row["version"]) for row in registry if row["millesime"] == year), default=0
+        ) + 1
+        if version > 1 and not (args.parquet / f"millesime={year}" / f"version={version - 1}").exists():
+            if not published:
+                raise FileNotFoundError(f"Previous snapshot for {year} is absent; a public data host is needed to restore it")
+            restored = restore_snapshot_year(
+                args.site_url, published, args.parquet, args.exports,
+                year=int(year), version=version - 1,
+            )
+            print(f"Restored {restored} previous {year} snapshot objects for comparison.")
+        ingest_file(
             source, origin="datagouv", registry_path=args.registry,
             parquet_root=args.parquet, history_root=args.history,
             url=publication.registry_url, last_modified=publication.last_modified,
         )
-        if not changed:
-            print(f"Rebuilding incomplete public bundle: {publication.name} version {version}.")
-        registry = read_registry(args.registry)
-        metadata = next(row for row in registry if row["sha256"] == checksum)
+        metadata = next(row for row in read_registry(args.registry) if row["sha256"] == checksum)
         result = generate_year_exports(
-            args.parquet, args.exports, year=year, version=version,
+            args.parquet, args.exports, year=int(year), version=version,
             source_name=metadata["name"], source_sha256=checksum,
         )
-        raw_path = publish_raw_source(source, args.exports, year=year, version=version)
-        result["files"].append(raw_path)
-        if os.environ.get("DVF_EPHEMERAL_RAW") == "1":
-            source.unlink(missing_ok=True)
-        changed_years[year] = (version, checksum, metadata["name"])
+        files = [*result["files"], publish_raw_source(source, args.exports, year=int(year), version=version)]
+        record_snapshot_source(args.exports, metadata)
+        _drop_raw(source)
+        counts: dict[str, int] = {}
         if version > 1:
-            history_file = args.history / f"millesime={year}" / f"versions={version - 1}-{version}" / "row_history.parquet"
-            if history_file.exists():
-                target = args.exports / "history" / str(year) / f"versions={version - 1}-{version}.parquet"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(history_file, target)
-                result["files"].append(target.relative_to(args.exports).as_posix())
-                manifest_path = args.exports / "manifest.json"
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                history_paths = manifest.setdefault("row_history", [])
-                relative = target.relative_to(args.exports).as_posix()
-                if relative not in history_paths:
-                    history_paths.append(relative)
-                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"Published bundle prepared for {year} version {version}: {len(result['files'])} files; {events} history events.")
+            history_file = _add_history_export(args.history, args.exports, int(year), version - 1, version)
+            if history_file:
+                files.append(history_file)
+                counts = _history_counts(args.exports / history_file)
+        changed = True
+        print(f"Bundle prepared for {year} version {version}: {len(files)} files.")
+        if args.site_url and not args.no_publish:
+            # Each year is committed on its own: a later failure never loses it.
+            published = _publish(args, run, published, files)
+            run.add(years_published=1, rows_added=counts.get("added", 0),
+                    rows_changed=counts.get("modified", 0), rows_removed=counts.get("removed", 0))
 
-    if changed_years and args.site_url:
-        token = os.environ.get("DVF_UPLOAD_TOKEN", "")
-        count = upload_exports(args.exports, args.site_url, token)
-        print(f"Uploaded {count} export files; manifest is published last.")
-    elif changed_years:
-        print("Exports are local only. Set DVF_SITE_URL and DVF_UPLOAD_TOKEN to publish them.")
-    else:
+    if not changed:
         print("No source changed; no exports were uploaded.")
+    elif args.no_publish or not args.site_url:
+        print("Exports are local only. Set DVF_SITE_URL and DVF_UPLOAD_TOKEN to publish them.")
     return 0
+
+
+def _drop_raw(source: Path) -> None:
+    if os.environ.get("DVF_EPHEMERAL_RAW") == "1":
+        source.unlink(missing_ok=True)
 
 
 def _command_restore(args) -> int:
@@ -300,7 +409,9 @@ def _command_restore(args) -> int:
     return 0
 
 
-def _command_sync_geography(args) -> int:
+def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
+    run = run or RunReceipt()
+    run.enter("geography")
     publications = discover_geography_publications(args.geo_api)
     if not publications:
         raise RuntimeError("The official geolocation dataset API returned no DVF resources")
@@ -314,10 +425,24 @@ def _command_sync_geography(args) -> int:
     manifest = fetch_manifest(args.site_url, args.exports)
     if manifest is None:
         raise RuntimeError("The public data host has no manifest for geography publication")
+    published = json.loads(json.dumps(manifest))
     current = manifest.setdefault("geography", {})
     history = manifest.setdefault("geography_history", {})
-    changed_paths: list[str] = []
-    metadata_changed = False
+    metadata_changed = published_any = False
+
+    def commit(paths: list[str]) -> None:
+        nonlocal published
+        manifest["geography_source"] = {
+            "name": "DVF géolocalisées (Etalab à partir des données DVF de la DGFiP)",
+            "url": GEOGRAPHY_DATASET_URL,
+            "license": "Licence Ouverte 2.0",
+        }
+        manifest["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        manifest_path = Path(args.exports) / "manifest.json"
+        temporary_manifest = manifest_path.with_suffix(".json.tmp")
+        temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary_manifest.replace(manifest_path)
+        published = _publish(args, run, published, paths)
 
     with tempfile.TemporaryDirectory(prefix="dvf-geography-source-") as temporary_name:
         temporary_root = Path(temporary_name)
@@ -336,6 +461,9 @@ def _command_sync_geography(args) -> int:
                 print(f"Unchanged geography: {publication.period}")
                 continue
 
+            run.enter("disk")
+            _require_free_disk(args, publication, GEOGRAPHY_WORKING_RATIO)
+            run.enter("geography")
             source = temporary_root / publication.name
             checksum, _ = download_geography_publication(publication, source)
             if checksum == old.get("source_sha256"):
@@ -351,20 +479,31 @@ def _command_sync_geography(args) -> int:
                 if updated != old:
                     current[year_key] = updated
                     metadata_changed = True
+                source.unlink()
                 print(f"Geography bytes unchanged: {publication.period}")
                 continue
 
+            snapshot_version = int(manifest.get("snapshots", {}).get(year_key, {}).get("version", 0))
+            if snapshot_version and not (
+                Path(args.parquet) / f"millesime={year_key}" / f"version={snapshot_version}"
+            ).exists():
+                # The transaction sync skips unchanged years, so their partitions may not be on disk.
+                restore_snapshot_year(
+                    args.site_url, published, args.parquet, args.exports,
+                    year=publication.year, version=snapshot_version,
+                )
             version = int(old.get("version", 0)) + 1
             source_relative = f"geography/sources/{year_key}/version={version}/{publication.name}"
             lookup_root_relative = f"geography/{year_key}/version={version}"
             source_target = Path(args.exports) / source_relative
             source_target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, source_target)
+            shutil.move(source, source_target)
             coverage = build_geography_lookup(
-                source,
+                source_target,
                 Path(args.exports) / lookup_root_relative,
                 args.parquet,
                 year=publication.year,
+                snapshot_version=snapshot_version or None,
             )
             details = {
                 department: f"{lookup_root_relative}/{relative}"
@@ -390,37 +529,91 @@ def _command_sync_geography(args) -> int:
                 year_history.append(old)
             year_history.append(entry)
             current[year_key] = entry
-            changed_paths.append(source_relative)
-            changed_paths.extend(details.values())
-            metadata_changed = True
+            commit([source_relative, *details.values()])
+            run.add(geography_published=1)
+            metadata_changed = False  # Already part of the manifest just published.
+            published_any = True
             rate = 100 * coverage["coverage_rate"]
             print(
                 f"Published geography {publication.period} v{version}: "
                 f"{coverage['rows_with_coordinates']:,}/{coverage['total_rows']:,} rows matched ({rate:.1f}%)."
             )
 
-    if not metadata_changed:
+    if metadata_changed:
+        commit([])
+    elif not published_any:
         print("No geolocation resource changed; no exports were uploaded.")
-        return 0
-
-    manifest["geography_source"] = {
-        "name": "DVF géolocalisées (Etalab à partir des données DVF de la DGFiP)",
-        "url": GEOGRAPHY_DATASET_URL,
-        "license": "Licence Ouverte 2.0",
-    }
-    manifest["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    manifest_path = Path(args.exports) / "manifest.json"
-    temporary_manifest = manifest_path.with_suffix(".json.tmp")
-    temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary_manifest.replace(manifest_path)
-    uploaded = upload_exports(
-        args.exports,
-        args.site_url,
-        os.environ.get("DVF_UPLOAD_TOKEN", ""),
-        paths=[*changed_paths, "manifest.json"],
-    )
-    print(f"Uploaded {uploaded} geolocation objects and the updated manifest.")
     return 0
+
+
+def _command_weekly(args) -> int:
+    """Run both syncs from one state directory and always leave a truthful receipt."""
+    state = args.state_dir
+    state.mkdir(parents=True, exist_ok=True)
+    args.registry = state / "source_files.csv"
+    args.raw_dir, args.parquet = state / "raw", state / "parquet"
+    args.history, args.exports = state / "row_history", state / "exports"
+    args.dry_run = False
+    args.dataset_api, args.geo_api = DATASET_API, GEOGRAPHY_DATASET_API
+
+    def terminate(_signal, _frame):
+        # Written now: uploads in flight can outlast the grace period before SIGKILL.
+        run.finish(interrupted=True)
+        raise KeyboardInterrupt
+
+    with (state / ".lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another refresh already uses this state directory.", file=sys.stderr)
+            return 75
+        run = RunReceipt(args.receipt or state / "receipt.json")
+        run.start()
+        previous_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            _clean_interrupted_work(args)
+            if not args.registry.exists() and args.seed_registry:
+                shutil.copyfile(args.seed_registry, args.registry)
+            _command_sync(args, run)
+            if not args.no_publish:
+                _command_sync_geography(args, run)
+            if args.prune_published:
+                for directory in (args.raw_dir, args.parquet, args.history):
+                    shutil.rmtree(directory, ignore_errors=True)
+        except KeyboardInterrupt:
+            print("Refresh interrupted; the next run resumes at the first unpublished year.", file=sys.stderr)
+            run.finish(interrupted=True)
+            return 1
+        except Exception:
+            traceback.print_exc()
+            run.finish(failed=True)
+            return 1
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+        print(json.dumps(run.finish()))
+    return 0
+
+
+def _clean_interrupted_work(args) -> None:
+    """Remove scratch files a killed run left behind; completed files are kept for resuming."""
+    shutil.rmtree(args.raw_dir, ignore_errors=True)
+    if os.environ.get("TMPDIR") == str(args.state_dir / "tmp"):
+        shutil.rmtree(args.state_dir / "tmp", ignore_errors=True)
+        (args.state_dir / "tmp").mkdir()
+    for root, pattern in ((args.exports, "dvf-export-*"), (args.parquet, ".dvf-*"),
+                          (args.history, "*/*/dvf-compare-*"), (args.exports, "geography/*/*/dvf-geography-*")):
+        for path in root.glob(pattern):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _add_run_options(command, *, rehearsal: bool = True) -> None:
+    command.add_argument("--min-free-gib", type=float, default=0,
+                         help="refuse to process a file that could leave less free disk than this")
+    command.add_argument("--prune-published", action="store_true",
+                         help="delete local copies once the public host serves them")
+    if rehearsal:
+        command.add_argument("--no-publish", action="store_true", help="build locally and never upload")
+        command.add_argument("--force-year", type=int, help="rebuild one published year (needs --no-publish)")
 
 
 def main(argv=None):
@@ -457,6 +650,7 @@ def main(argv=None):
     sync.add_argument("--history", type=Path, default=Path("data/row_history"))
     sync.add_argument("--exports", type=Path, default=Path("exports"))
     sync.add_argument("--dry-run", action="store_true")
+    _add_run_options(sync)
     sync.set_defaults(func=_command_sync)
 
     restore = commands.add_parser("restore", help="restore a published snapshot from the public data host")
@@ -473,7 +667,16 @@ def main(argv=None):
     geography.add_argument("--exports", type=Path, default=Path("exports"))
     geography.add_argument("--parquet", type=Path, default=Path("parquet"))
     geography.add_argument("--dry-run", action="store_true")
+    _add_run_options(geography, rehearsal=False)
     geography.set_defaults(func=_command_sync_geography)
+
+    weekly = commands.add_parser("weekly", help="unattended refresh: transactions, geography and run receipt")
+    weekly.add_argument("--site-url", default=os.environ.get("DVF_SITE_URL", ""), required=not bool(os.environ.get("DVF_SITE_URL")))
+    weekly.add_argument("--state-dir", type=Path, required=True)
+    weekly.add_argument("--seed-registry", type=Path, help="initial registry for an empty state directory")
+    weekly.add_argument("--receipt", type=Path, help="defaults to <state-dir>/receipt.json")
+    _add_run_options(weekly)
+    weekly.set_defaults(func=_command_weekly)
 
     parse = commands.add_parser("parse", help="parse one source file into Parquet")
     parse.add_argument("source", type=Path)
@@ -536,4 +739,4 @@ def _command_audit(args) -> int:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

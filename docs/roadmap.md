@@ -49,7 +49,7 @@ et attribue clairement les données à la DGFiP en renvoyant vers data.gouv.fr.
 - **007 — Export contract:** versioned department Parquet, year-level KPI and
   search bundles, source archives, row-history files, and an attribution-rich
   manifest are published to the separate data host.
-- **008 — Scheduled refresh:** a weekly Actions workflow discovers resources
+- **008 — Scheduled refresh:** a weekly job discovers resources
   dynamically, compares changed snapshots against the previous public Parquet,
   publishes versioned files, and commits safe source metadata only.
 - **014 — Backup and restore:** document and exercise a reproducible backup

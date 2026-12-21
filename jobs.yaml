@@ -21,7 +21,14 @@ jobs:
     impact: The public fronts keep showing the previous DVF version until the next successful sync.
     counter_labels:
       new_version: New version published
+      years_checked: Years checked
+      years_skipped: Years already up to date
+      years_published: Years published
       files_downloaded: Files downloaded
+      files_uploaded: Files uploaded
+      files_skipped: Uploads skipped (identical)
+      geography_published: Location files published
+      years_withdrawn: Years withdrawn by the source
       rows_added: Rows added
       rows_changed: Rows changed
       rows_removed: Rows removed

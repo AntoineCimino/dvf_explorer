@@ -1,1 +1,3 @@
 duckdb==1.4.1
+# Required by DuckDB to register the row-hash functions used in snapshot comparison.
+numpy==2.3.4

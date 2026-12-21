@@ -276,11 +276,36 @@ def compare_snapshot_files(
         prev_glob = (previous_root / "dept=*" / "part-*.parquet").as_posix()
         curr_glob = (current_root / "dept=*" / "part-*.parquet").as_posix()
         try:
-            for table, glob in (("old_rows", prev_glob), ("new_rows", curr_glob)):
+            # Rows stored identically in both snapshots cancel out before the Python hash
+            # functions run: they are nearly all rows, and hashing them took over 13 minutes
+            # per year. Equal stored rows have equal hashes, so the differences are the same.
+            stored = "md5_number(to_json(struct_pack(" + ", ".join(
+                f'"{name}" := "{name}"' for name in CANONICAL_COLUMNS
+            ) + "))::VARCHAR)"
+            source = "read_parquet(?, hive_partitioning=true, union_by_name=true)"
+            for table, glob in (("old_stored", prev_glob), ("new_stored", curr_glob)):
+                connection.execute(
+                    f"CREATE TABLE {table} AS SELECT {stored} AS stored_id, count(*)::BIGINT AS occurrences "
+                    f"FROM {source} GROUP BY stored_id",
+                    [glob],
+                )
+            identical = connection.execute(
+                "SELECT coalesce(sum(least(o.occurrences, n.occurrences)), 0) "
+                "FROM old_stored o JOIN new_stored n USING (stored_id)"
+            ).fetchone()[0]
+            for table, glob, own, other in (("old_rows", prev_glob, "old_stored", "new_stored"),
+                                            ("new_rows", curr_glob, "new_stored", "old_stored")):
+                connection.execute(
+                    f"CREATE TABLE {table}_surplus AS SELECT stored_id, coalesce(other.occurrences, 0) AS cancelled "
+                    f"FROM {own} own LEFT JOIN {other} other USING (stored_id) "
+                    f"WHERE own.occurrences > coalesce(other.occurrences, 0)"
+                )
                 connection.execute(
                     f"CREATE TABLE {table} AS SELECT {columns}, "
-                    f"dvf_row_hash({values}) AS row_hash, dvf_mutation_key({values}) AS mutation_key "
-                    f"FROM read_parquet(?, hive_partitioning=true, union_by_name=true)",
+                    f"dvf_row_hash({values}) AS row_hash, dvf_mutation_key({values}) AS mutation_key FROM ("
+                    f"SELECT rows.*, cancelled, row_number() OVER (PARTITION BY stored_id) AS stored_rank "
+                    f"FROM (SELECT {columns}, {stored} AS stored_id FROM {source}) rows "
+                    f"JOIN {table}_surplus USING (stored_id)) WHERE stored_rank > cancelled",
                     [glob],
                 )
                 connection.execute(
@@ -369,7 +394,7 @@ def compare_snapshot_files(
             counts = {row[0]: int(row[1]) for row in connection.execute(
                 "SELECT status, count(*) FROM events GROUP BY status"
             ).fetchall()}
-            counts["unchanged"] = int(unchanged)
+            counts["unchanged"] = int(identical) + int(unchanged)
             for status in ("added", "removed", "modified", "unchanged"):
                 counts.setdefault(status, 0)
             return counts

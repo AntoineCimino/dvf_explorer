@@ -1,20 +1,35 @@
-# Run-summary annotation (dev_monitor contract)
+# Weekly run receipt and summary
 
-The last step of `.github/workflows/weekly_sync.yml` (`if: always()`) runs
-`python -m src.run_summary <sync-log> <duration_seconds>`. It parses the stdout of `src.main sync`
-(no extra state) and emits GitHub annotations that dev_monitor reads instead of a local ledger:
+`python -m src.main weekly` writes one JSON receipt per run (default `<state-dir>/receipt.json`),
+atomically, at the start (`running`) and at the end, including after a failure or an interruption.
+It contains status codes and counts only: no path, URL, token or exception text.
+
+```json
+{"schema_version": 1, "job": "dvf-weekly-sync", "status": "ok", "error_code": null,
+ "started_at": "...", "finished_at": "...", "duration_seconds": 1, "counters": {"years_checked": 6}}
+```
+
+- `status`: `running`, `ok`, `alert` (rows disappeared from the official source, or it returned to an older file) or `error`.
+- `error_code`: `interrupted`, or `<stage>_failed` with the stage among `startup`, `discovery`,
+  `manifest`, `disk`, `download`, `processing`, `upload`, `geography`.
+- `years_checked` / `years_skipped` / `years_published`: a skipped year is already published.
+- `files_downloaded`: source files really downloaded. Zero is normal in an unchanged week.
+- `files_uploaded` / `files_skipped`: a skipped file is already served with identical content.
+  Both stay accurate when an upload fails part-way.
+- `rows_added` / `rows_changed` / `rows_removed`: summed over the years published by this run.
+- `years_withdrawn`: the official file is an older version than the one served, which stays
+  public. This raises `alert` every week until the source changes or the owner decides.
+- `geography_published`: parcel-location publications uploaded.
+
+## Consumers
+
+- **VPS:** the `vps_ops` health probe validates the receipt and Dev Monitor renders it.
+- **GitHub Actions:** `python -m src.run_summary <receipt.json>` prints the annotations below and
+  always exits 0. `new_version=yes` means at least one year was published.
 
 ```
-::notice title=run-summary::new_version=yes|no files_downloaded=N rows_added=N rows_changed=N rows_removed=N duration_seconds=N
-::warning title=run-alert::<one-sentence reason>     (only when an anomaly is detected)
+::notice title=run-summary::new_version=yes|no years_checked=N ... duration_seconds=N
+::warning title=run-alert::<one-sentence reason>     (only for `alert`, `error` or a missing receipt)
 ```
 
-- `new_version`: at least one millésime was republished (`Published bundle prepared ...`).
-- `files_downloaded`: publications discovered on data.gouv.fr (all are downloaded each run).
-- `rows_added` / `rows_changed` / `rows_removed`: summed `added` / `modified` / `removed` of every
-  `Comparison ...` line. History is never deleted; `rows_removed` > 0 means rows vanished from the source.
-- `duration_seconds`: wall time from the start of the sync step to the summary step.
-
-`run-alert` reasons (wording mirrors the `counter_labels` in `jobs.yaml`): "No files downloaded ..."
-(sync failed or log missing), or "N rows removed from the official source ..." (`rows_removed` > 0).
-Keys are stable; new keys may be appended. The step always exits 0.
+Keys are stable; new keys may be appended.

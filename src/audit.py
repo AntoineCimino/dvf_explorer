@@ -6,6 +6,7 @@ import csv
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -71,6 +72,12 @@ def audit_snapshot(
 
     con = duckdb.connect()
     try:
+        con.execute("SET threads=1")
+        memory_limit = os.environ.get("DVF_DUCKDB_MEMORY_LIMIT")
+        if memory_limit:
+            if not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB)", memory_limit, re.I):
+                raise ValueError("DVF_DUCKDB_MEMORY_LIMIT must be a size such as 3GB")
+            con.execute(f"SET memory_limit = '{memory_limit}'")
         parquet_glob = (snapshot / "dept=*" / "part-*.parquet").resolve().as_posix()
         columns = [row[0] for row in con.execute(
             "DESCRIBE SELECT * FROM read_parquet(?)", [parquet_glob]
@@ -78,8 +85,9 @@ def audit_snapshot(
         row_struct = ", ".join(
             f'"{column}" := "{column}"' for column in columns
         )
+        # Distinct 128-bit digests instead of whole rows: the latter took 3.6 GB on 4.6M rows.
         parquet_rows, distinct_rows = con.execute(
-            f"SELECT count(*), count(DISTINCT to_json(struct_pack({row_struct}))) "
+            f"SELECT count(*), count(DISTINCT md5_number(to_json(struct_pack({row_struct}))::VARCHAR)) "
             "FROM read_parquet(?)", [parquet_glob],
         ).fetchone()
         parquet_departments = {
