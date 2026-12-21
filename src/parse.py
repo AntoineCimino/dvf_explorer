@@ -70,7 +70,7 @@ for _index in range(1, 6):
 # The document identifier is empty in published files; article references are
 # legal annotations rather than transaction attributes.
 _IGNORED_HEADERS = {
-    "id_document", "identifiant_de_document", "code_service_ch",
+    "id_document", "identifiant_de_document", "code_service_ch", "code_service_sages",
     "reference_document", "1_articles_cgi", "2_articles_cgi",
     "3_articles_cgi", "4_articles_cgi", "5_articles_cgi",
     "identifiant_local", "id_local",

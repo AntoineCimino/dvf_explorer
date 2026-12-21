@@ -69,3 +69,13 @@ def test_unknown_header_fails_loudly(tmp_path):
     source.write_text("Mystery field|Date mutation\nfoo|12/03/2024\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unknown DVF header"):
         parse_file(source, tmp_path / "out")
+
+
+@pytest.mark.parametrize("header", ["Code service CH", "Code service sages", "Identifiant de document"])
+def test_leading_office_column_of_every_publication_is_ignored(tmp_path, header):
+    source = tmp_path / "valeursfoncieres-2018.txt"
+    source.write_text(
+        f"{header}|No disposition|Date mutation|Nature mutation|Valeur fonciere|Code departement|Code commune\n"
+        "|000001|03/01/2018|Vente|109000,00|01|53\n", encoding="utf-8")
+
+    assert len(parse_file(source, tmp_path / "parquet")) == 1
