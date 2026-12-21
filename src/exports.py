@@ -110,6 +110,78 @@ def _copy_parquet(connection: duckdb.DuckDBPyConnection, query: str, target: Pat
     temporary.replace(target)
 
 
+def configure_connection(connection: duckdb.DuckDBPyConnection, spill_dir: Path) -> None:
+    """Keep DuckDB small on the VPS that also serves the site: one thread, bounded memory, disk spill."""
+    connection.execute("SET threads=1")
+    connection.execute("SET preserve_insertion_order=true")
+    memory_limit = os.environ.get("DVF_DUCKDB_MEMORY_LIMIT")
+    if memory_limit:
+        if not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB)", memory_limit, re.I):
+            raise ValueError("DVF_DUCKDB_MEMORY_LIMIT must be a size such as 3GB")
+        connection.execute(f"SET memory_limit = '{memory_limit}'")
+    escaped_spill = Path(spill_dir).as_posix().replace("'", "''")
+    connection.execute(f"SET temp_directory = '{escaped_spill}'")
+
+
+def write_indicators(connection: duckdb.DuckDBPyConnection, rows: str, exports_root: Path, *, year: int) -> str:
+    """Write the indicators of one year from its source rows and return their relative path.
+
+    DVF has no sale identifier, and its disposition number is nearly always 1. The sale rule is the
+    one of the page (fronts/web/src/sales.ts): same date, nature, price and commune. Surfaces and
+    prices per square metre only use sales with exactly one building, counted once per land use.
+    """
+    parcel = "prefixe_section, section, no_plan"
+    building = (f"{parcel}, type_local, surface_reelle_bati, nombre_pieces_principales, no_voie, btq, voie, "
+                "lot_1, lot_2, lot_3, lot_4, lot_5")
+    connection.execute(f"""
+        CREATE OR REPLACE TEMP TABLE sale_rows AS
+        SELECT *, md5_number(concat_ws('|', CAST(date_mutation AS VARCHAR), coalesce(nature_mutation, ''),
+                 coalesce(CAST(valeur_fonciere AS VARCHAR), ''), insee_code,
+                 CASE WHEN valeur_fonciere IS NULL THEN concat_ws(' ', no_voie, voie, section, no_plan) ELSE '' END)) AS sale_id
+        FROM (SELECT date_mutation, nature_mutation, valeur_fonciere, insee_code, code_departement, commune, code_postal,
+                     {building}, nature_culture, nature_culture_speciale, surface_terrain FROM {rows})
+        WHERE code_departement IS NOT NULL AND date_mutation IS NOT NULL AND insee_code IS NOT NULL
+    """)
+    connection.execute(f"""
+        CREATE OR REPLACE TEMP TABLE sales AS
+        WITH repeated AS (
+            SELECT sale_id, {building}, count(*) AS copies FROM sale_rows
+            WHERE coalesce(type_local, '') NOT IN ('', 'Dépendance')
+            GROUP BY sale_id, {building}, nature_culture, nature_culture_speciale, surface_terrain
+        ), properties AS (
+            SELECT sale_id, surface_reelle_bati AS surface, max(copies) AS copies FROM repeated GROUP BY sale_id, {building}
+        ), single AS (
+            SELECT sale_id, nullif(sum(surface), 0) AS surface FROM properties GROUP BY sale_id HAVING sum(copies) = 1
+        ), grouped AS (
+            SELECT sale_id, min(insee_code) AS insee_code, min(code_departement) AS department, min(commune) AS commune,
+                   min(code_postal) AS code_postal, max(valeur_fonciere) AS price
+            FROM sale_rows GROUP BY sale_id
+        )
+        SELECT grouped.*, surface, nullif(price, 0) / surface AS price_per_m2 FROM grouped LEFT JOIN single USING (sale_id)
+    """)
+    measures = """count(*)::BIGINT AS transaction_count, count(price_per_m2)::BIGINT AS price_per_m2_count,
+        median(price) AS median_price, median(price_per_m2) AS median_price_per_m2,
+        quantile_cont(price_per_m2, 0.25) AS p25_price_per_m2, quantile_cont(price_per_m2, 0.75) AS p75_price_per_m2,
+        median(surface) AS median_surface"""
+    national = _fetch_all(connection, f"SELECT 'France' AS commune, 'FR' AS insee_code, '00' AS department, {measures} FROM sales")
+    departments = _fetch_all(connection, f"""
+        SELECT 'Département ' || department AS commune, department AS insee_code, department, {measures}
+        FROM sales GROUP BY department ORDER BY department""")
+    communes = _fetch_all(connection, f"""
+        SELECT min(commune) AS commune, insee_code, min(code_postal) AS code_postal, min(department) AS department, {measures}
+        FROM sales GROUP BY insee_code ORDER BY commune, insee_code""")
+    connection.execute("DROP TABLE sales; DROP TABLE sale_rows")
+    for row in (*national, *departments, *communes):
+        row["year"] = year
+    relative = f"kpis/{year}.json.gz"
+    _write_json_gz(Path(exports_root) / relative, {
+        "national": _normalise_kpis(national),
+        "departments": _normalise_kpis(departments),
+        "communes": _normalise_kpis(communes),
+    })
+    return relative
+
+
 def generate_year_exports(
     parquet_root: Path,
     exports_root: Path,
@@ -129,15 +201,7 @@ def generate_year_exports(
     spill_dir = Path(temporary_name) / "spill"
     spill_dir.mkdir()
     connection = duckdb.connect(str(Path(temporary_name) / "exports.duckdb"))
-    connection.execute("SET threads=1")
-    connection.execute("SET preserve_insertion_order=true")
-    memory_limit = os.environ.get("DVF_DUCKDB_MEMORY_LIMIT")
-    if memory_limit:
-        if not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB)", memory_limit, re.I):
-            raise ValueError("DVF_DUCKDB_MEMORY_LIMIT must be a size such as 3GB")
-        connection.execute(f"SET memory_limit = '{memory_limit}'")
-    escaped_spill = spill_dir.as_posix().replace("'", "''")
-    connection.execute(f"SET temp_directory = '{escaped_spill}'")
+    configure_connection(connection, spill_dir)
     connection.execute(f"""
         CREATE TEMP VIEW dvf_snapshots AS
         SELECT * FROM read_parquet(
@@ -195,64 +259,10 @@ def generate_year_exports(
             result["details"][str(department)] = relative
             result["files"].append(relative)
 
-        connection.execute(f"""
-            CREATE OR REPLACE TEMP VIEW transactions AS
-            SELECT date_mutation, no_disposition, insee_code, code_departement,
-                   any_value(commune) AS commune, min(code_postal) AS code_postal,
-                   max(valeur_fonciere) AS price,
-                   sum(DISTINCT surface_reelle_bati) FILTER (WHERE surface_reelle_bati > 0) AS surface
-            FROM dvf_snapshots
-            WHERE CAST(millesime AS INTEGER) = {int(year)}
-              AND code_departement IS NOT NULL AND date_mutation IS NOT NULL
-              AND no_disposition IS NOT NULL
-            GROUP BY date_mutation, no_disposition, insee_code, code_departement
-        """)
-
-        aggregate = """
-            SELECT ?::INTEGER AS year, count(*)::BIGINT AS transaction_count,
-                   median(price) AS median_price,
-                   median(price / nullif(surface, 0)) AS median_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.25) AS p25_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.75) AS p75_price_per_m2,
-                   median(surface) AS median_surface
-            FROM transactions {where}
-        """
-        national = _fetch_all(connection, aggregate.format(where=""), [year])[0]
-        national.update(commune="France", insee_code="FR", department="00")
-        departments = _fetch_all(connection, """
-            SELECT code_departement AS department, count(*)::BIGINT AS transaction_count,
-                   median(price) AS median_price,
-                   median(price / nullif(surface, 0)) AS median_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.25) AS p25_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.75) AS p75_price_per_m2,
-                   median(surface) AS median_surface
-            FROM transactions GROUP BY code_departement ORDER BY code_departement
-        """)
-        for row in departments:
-            row["year"] = year
-            row["commune"] = f"Département {row['department']}"
-            row["insee_code"] = row["department"]
-        communes = _fetch_all(connection, """
-            SELECT commune, insee_code, min(code_postal) AS code_postal,
-                   code_departement AS department, count(*)::BIGINT AS transaction_count,
-                   median(price) AS median_price,
-                   median(price / nullif(surface, 0)) AS median_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.25) AS p25_price_per_m2,
-                   quantile_cont(price / nullif(surface, 0), 0.75) AS p75_price_per_m2,
-                   median(surface) AS median_surface
-            FROM transactions WHERE insee_code IS NOT NULL
-            GROUP BY commune, insee_code, code_departement
-            ORDER BY commune, insee_code
-        """)
-        for row in communes:
-            row["year"] = year
-
-        kpi_path = f"kpis/{year}.json.gz"
-        _write_json_gz(exports_root / kpi_path, {
-            "national": _normalise_kpis([national]),
-            "departments": _normalise_kpis(departments),
-            "communes": _normalise_kpis(communes),
-        })
+        kpi_path = write_indicators(
+            connection, "(SELECT * FROM dvf_snapshots "
+            f"WHERE CAST(millesime AS INTEGER) = {int(year)})", exports_root, year=int(year),
+        )
         result["kpis"] = kpi_path
         result["files"].append(kpi_path)
 

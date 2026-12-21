@@ -19,6 +19,7 @@ import duckdb
 
 from src.data_host import (
     check_manifest_preserved,
+    download_export,
     fetch_manifest,
     read_manifest,
     restore_snapshot_year,
@@ -27,7 +28,7 @@ from src.data_host import (
 from src.audit import audit_snapshot, write_audit
 from src.datagouv import DATASET_API, discover_publications, download_publication
 from src.diff import compare_snapshot_files
-from src.exports import generate_year_exports, publish_raw_source, record_snapshot_source
+from src.exports import configure_connection, generate_year_exports, publish_raw_source, record_snapshot_source, write_indicators
 from src.geography import (
     GEOGRAPHY_DATASET_API,
     GEOGRAPHY_DATASET_URL,
@@ -129,42 +130,99 @@ def _command_ingest(args) -> int:
 def _command_import_archive(args) -> int:
     if args.site_url and args.no_exports:
         raise ValueError("--site-url requires data exports")
+    source, raw_dir = args.source.resolve(), args.raw_dir.resolve()
+    if source == raw_dir or raw_dir in source.parents or source in raw_dir.parents:
+        raise ValueError("The archive path and --raw-dir must not overlap: the originals would be moved or deleted")
     args.raw_dir.mkdir(parents=True, exist_ok=True)
+    run, published = RunReceipt(), None
     if args.site_url:
-        fetch_manifest(args.site_url, args.exports)
+        published = fetch_manifest(args.site_url, args.exports)
+        if published:
+            drop_unpublished_versions(args.registry, published)
+            merge_published_versions(args.registry, published)
+        elif read_registry(args.registry):
+            raise RuntimeError("The registry lists versions but the public host has no manifest; restore it first")
     changed_count = 0
-    with tempfile.TemporaryDirectory(prefix="dvf-archive-") as staging_name:
+    with tempfile.TemporaryDirectory(prefix="dvf-archive-", dir=args.raw_dir) as staging_name:
         sources = collect_sources(args.source, Path(staging_name))
+        full_years = {millesime_from_name(path.name) for path in sources if not _is_half_year(path.name)}
         for staged in sources:
+            checksum, _ = fingerprint(staged)
+            year = millesime_from_name(staged.name)
+            known = next((row for row in read_registry(args.registry) if row["sha256"] == checksum), None)
+            if published and known and _is_settled(published, known):
+                print(f"Already published: {staged.name}")
+                staged.unlink()
+                continue
+            served = (published or {}).get("snapshots", {}).get(str(year), {})
+            if _keeps_full_year(staged.name, served) or (_is_half_year(staged.name) and year in full_years):
+                print(f"Kept the full year {year}: {staged.name} covers only one semester.")
+                staged.unlink()
+                continue
+            if served and not _is_half_year(served.get("source_name") or ""):
+                # An archive only fills a missing year or completes a half year; it never replaces a full one.
+                print(f"Already served as a full year: {staged.name} skipped.")
+                staged.unlink()
+                continue
+            if served and not (args.parquet / f"millesime={year}" / f"version={served['version']}").exists():
+                restore_snapshot_year(args.site_url, published, args.parquet, args.exports,
+                                      year=year, version=int(served["version"]))
             raw_target = args.raw_dir / staged.name
-            if not raw_target.exists() or fingerprint(raw_target)[0] != fingerprint(staged)[0]:
-                temporary = raw_target.with_name(f".{raw_target.name}.tmp")
-                shutil.copyfile(staged, temporary)
-                temporary.replace(raw_target)
+            staged.replace(raw_target)
             changed, version, _ = ingest_file(
                 raw_target, origin="kdrive", registry_path=args.registry,
                 parquet_root=args.parquet, history_root=args.history,
             )
-            year = millesime_from_name(raw_target.name)
-            if changed:
-                changed_count += 1
-                checksum, _ = fingerprint(raw_target)
-                current = next(row for row in read_registry(args.registry) if row["sha256"] == checksum)
-                if not args.no_exports:
-                    result = generate_year_exports(
-                        args.parquet, args.exports, year=year, version=version,
-                        source_name=current["name"], source_sha256=checksum,
-                    )
-                    raw_path = publish_raw_source(raw_target, args.exports, year=year, version=version)
-                    result["files"].append(raw_path)
-                    if version > 1:
-                        _add_history_export(args.history, args.exports, year, version - 1, version)
-                    print(f"Exported {year} version {version}: {len(result['files'])} files.")
-    if changed_count and args.site_url:
-        upload_exports(args.exports, args.site_url, os.environ.get("DVF_UPLOAD_TOKEN", ""))
-        print("Uploaded historical snapshots and exports to the public data host.")
+            if not changed and not published:
+                continue
+            changed_count += 1
+            if args.no_exports:
+                continue
+            current = next(row for row in read_registry(args.registry) if row["sha256"] == checksum)
+            result = generate_year_exports(
+                args.parquet, args.exports, year=year, version=version,
+                source_name=current["name"], source_sha256=checksum,
+            )
+            files = [*result["files"], publish_raw_source(raw_target, args.exports, year=year, version=version)]
+            record_snapshot_source(args.exports, current)
+            if version > 1:
+                history = _add_history_export(args.history, args.exports, year, version - 1, version)
+                files += [history] if history else []
+            print(f"Exported {year} version {version}: {len(files)} files.")
+            if args.site_url:
+                published = _publish(args, run, published, files)
+            _drop_raw(raw_target)
     if not changed_count:
         print("Archive already imported; no work needed.")
+    return 0
+
+
+def _command_rebuild_indicators(args) -> int:
+    """Recompute the indicators of every published year from its published department files."""
+    published = fetch_manifest(args.site_url, args.exports)
+    if not published:
+        raise RuntimeError("The data host has no manifest")
+    manifest, paths = json.loads(json.dumps(published)), []
+    manifest.setdefault("kpi_files", {})
+    for year, snapshot in sorted(manifest["snapshots"].items()):
+        if not snapshot.get("details"):
+            raise RuntimeError(f"The manifest lists no department files for {year}")
+        with tempfile.TemporaryDirectory(prefix="dvf-indicators-", dir=args.exports) as folder:
+            for relative in snapshot["details"].values():
+                download_export(args.site_url, relative, Path(folder) / Path(relative).name)
+            connection = duckdb.connect()
+            try:
+                configure_connection(connection, Path(folder) / "spill")
+                pattern = Path(folder).resolve().as_posix().replace("'", "''")
+                manifest["kpi_files"][year] = write_indicators(
+                    connection, f"read_parquet('{pattern}/*.parquet', union_by_name=true)", args.exports, year=int(year))
+            finally:
+                connection.close()
+        paths.append(manifest["kpi_files"][year])
+        print(f"Indicators rebuilt for {year}.")
+    manifest["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    (args.exports / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _publish(args, RunReceipt(), published, paths)
     return 0
 
 
@@ -197,10 +255,18 @@ def _is_published(manifest: dict | None, row: dict[str, str]) -> bool:
     )
 
 
+def _is_half_year(name: str) -> bool:
+    return re.search(r"[-_]s[12](\.txt)?$", name, re.I) is not None
+
+
+def _keeps_full_year(name: str, served: dict) -> bool:
+    """data.gouv.fr drops the first semester of its oldest year: never lose the full year for it."""
+    return bool(served) and _is_half_year(name) and not _is_half_year(served.get("source_name") or served.get("period") or "")
+
+
 def _preference(publication) -> tuple[bool, str]:
     """A full-year file always wins over a half-year one, then the most recent."""
-    half_year = re.search(r"[-_]s[12]\.txt$", publication.name, re.I)
-    return half_year is None, publication.last_modified
+    return not _is_half_year(publication.name), publication.last_modified
 
 
 def _is_settled(manifest: dict | None, row: dict[str, str]) -> bool:
@@ -317,6 +383,10 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         year = str(publication.millesime)
         forced = args.force_year == publication.millesime
         run.add(years_checked=1)
+        if not forced and _keeps_full_year(publication.name, (published or {}).get("snapshots", {}).get(year, {})):
+            run.add(years_skipped=1)
+            print(f"Kept the full year {year}: {publication.name} covers only one semester.")
+            continue
         described = [
             row for row in read_registry(args.registry)
             if row["millesime"] == year and publication.last_modified
@@ -459,6 +529,9 @@ def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
         for publication in publications:
             year_key = str(publication.year)
             old = current.get(year_key, {})
+            if _keeps_full_year(publication.period, {"period": old["period"]} if old.get("period") else {}):
+                print(f"Kept the full-year geography: {publication.period} covers only one semester.")
+                continue
             if (
                 old.get("resource_id") == publication.resource_id
                 and old.get("last_modified") == publication.last_modified
@@ -649,7 +722,13 @@ def main(argv=None):
     archive.add_argument("--exports", type=Path, default=Path("exports"))
     archive.add_argument("--no-exports", action="store_true", help="skip public bundles but retain local Parquet")
     archive.add_argument("--site-url", default=os.environ.get("DVF_SITE_URL", ""))
+    archive.add_argument("--prune-published", action="store_true", help="delete versioned files once uploaded")
     archive.set_defaults(func=_command_import_archive)
+
+    indicators = commands.add_parser("rebuild-indicators", help="recompute and publish the indicators of every year")
+    indicators.add_argument("--site-url", default=os.environ.get("DVF_SITE_URL", ""), required=not bool(os.environ.get("DVF_SITE_URL")))
+    indicators.add_argument("--exports", type=Path, default=Path("exports"))
+    indicators.set_defaults(func=_command_rebuild_indicators, prune_published=False)
 
     sync = commands.add_parser("sync", help="discover every current DVF publication and refresh changed millésimes")
     sync.add_argument("--dataset-api", default=DATASET_API)

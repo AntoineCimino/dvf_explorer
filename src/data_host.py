@@ -184,6 +184,10 @@ def _download_object(site_url: str, relative: str, target: Path) -> None:
         raise RuntimeError(f"Could not download published export {relative}") from None
 
 
+def download_export(site_url: str, relative: str, target: Path) -> None:
+    _download_object(site_url, relative, target)
+
+
 def _content_type(path: Path) -> tuple[str, str | None]:
     if path.suffix == ".parquet":
         return "application/vnd.apache.parquet", None

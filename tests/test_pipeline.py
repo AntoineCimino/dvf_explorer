@@ -93,3 +93,69 @@ def test_year_export_contract_contains_source_attribution_and_department_details
     })
     assert result_row[1:] == (None, None)
     assert result["files"][-1] == "manifest.json"
+
+
+def _archive_args(tmp_path, source):
+    return ["import-archive", str(source), "--registry", str(tmp_path / "source_files.csv"),
+            "--raw-dir", str(tmp_path / "raw"), "--parquet", str(tmp_path / "parquet"),
+            "--history", str(tmp_path / "history"), "--exports", str(tmp_path / "exports"), "--no-exports"]
+
+
+def test_archive_import_keeps_the_full_year_and_leaves_originals_untouched(tmp_path, monkeypatch):
+    monkeypatch.setenv("DVF_EPHEMERAL_RAW", "1")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    write_source(archive / "valeursfoncieres-2024.txt", "100000,00")
+    write_source(archive / "valeursfoncieres-2024-s2.txt", "200000,00")
+    before = {path.name: path.read_bytes() for path in archive.iterdir()}
+
+    assert main(_archive_args(tmp_path, archive)) == 0
+
+    rows = list(csv.DictReader((tmp_path / "source_files.csv").open(encoding="utf-8")))
+    assert [(row["name"], row["version"]) for row in rows] == [("valeursfoncieres-2024.txt", "1")]
+    assert {path.name: path.read_bytes() for path in archive.iterdir()} == before
+
+
+def test_archive_import_refuses_a_source_inside_the_raw_directory(tmp_path):
+    import pytest
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_source(raw / "valeursfoncieres-2024.txt", "100000,00")
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        main(_archive_args(tmp_path, raw))
+    assert (raw / "valeursfoncieres-2024.txt").exists()
+
+
+def test_rebuild_indicators_rewrites_only_the_indicator_files(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import src.main as cli
+
+    source = tmp_path / "valeursfoncieres-2024.txt"
+    write_source(source, "100000,00")
+    parquet, exports = tmp_path / "parquet", tmp_path / "exports"
+    cli.ingest_file(source, origin="kdrive", registry_path=tmp_path / "registry.csv",
+                    parquet_root=parquet, history_root=tmp_path / "history")
+    generate_year_exports(parquet, exports, year=2024, version=1,
+                          source_name=source.name, source_sha256="0" * 64)
+    published = json.loads((exports / "manifest.json").read_text(encoding="utf-8"))
+    (exports / published["kpi_files"]["2024"]).unlink()
+    host = tmp_path / "host"
+    shutil.copytree(exports, host)
+    sent = []
+    monkeypatch.setattr(cli, "fetch_manifest", lambda url, root: json.loads(json.dumps(published)))
+    monkeypatch.setattr(cli, "download_export", lambda url, relative, target: shutil.copyfile(host / relative, target))
+    monkeypatch.setattr(cli, "_publish", lambda args, run, before, paths: sent.append((before, paths)))
+
+    assert main(["rebuild-indicators", "--site-url", "https://example.invalid", "--exports", str(exports)]) == 0
+
+    assert sent == [(published, ["kpis/2024.json.gz"])]
+    rebuilt = json.loads((exports / "manifest.json").read_text(encoding="utf-8"))
+    assert {key: value for key, value in rebuilt.items() if key != "generated_at"} == \
+        {key: value for key, value in published.items() if key != "generated_at"}
+    import gzip
+    kpis = json.loads(gzip.decompress((exports / "kpis/2024.json.gz").read_bytes()))
+    assert kpis["national"][0]["transaction_count"] == 1
+    assert not list(exports.glob("dvf-indicators-*"))
