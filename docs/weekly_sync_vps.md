@@ -8,7 +8,7 @@ cutover below. Exactly one scheduler may be enabled at any time.
 | Job | `dvf-explorer-weekly-sync@dvf_explorer`, instance `dvf-weekly-sync` |
 | Schedule | `job@dvf-weekly-sync.timer`, Mondays 12:05 Europe/Paris |
 | Definition | `vps_ops`: `compose/jobs/dvf-weekly-sync.yml`, `systemd/job-dvf-weekly-sync.conf` |
-| State | `/srv/vps-jobs/dvf-weekly-sync/prod/state` (UID 10001), disposable |
+| State | `/srv/vps-jobs/dvf-weekly-sync/prod/state` (UID 10030), disposable |
 | Receipt | `state/receipt.json`, contract in [run_summary.md](run_summary.md) |
 | Secret | `DVF_UPLOAD_TOKEN`, only in `/etc/vps-ops/jobs/dvf-weekly-sync/.env` |
 
@@ -44,7 +44,7 @@ in Python: allow over 15 minutes per year for that comparison.
 2. Create the state directory and lock on the VPS:
    ```sh
    sudo install -d -m 0755 /srv/vps-jobs/dvf-weekly-sync /srv/vps-jobs/dvf-weekly-sync/prod
-   sudo install -d -m 0755 -o 10001 -g 10001 /srv/vps-jobs/dvf-weekly-sync/prod/state
+   sudo install -d -m 0755 -o 10030 -g 10030 /srv/vps-jobs/dvf-weekly-sync/prod/state
    sudo install -m 0660 -o root -g deploy /dev/null /srv/vps-jobs/dvf-weekly-sync/lock
    ```
 3. Write `DVF_IMAGE=sha256:...` and `DVF_UPLOAD_TOKEN=...` to the SOPS file
@@ -63,7 +63,7 @@ in Python: allow over 15 minutes per year for that comparison.
 Rebuild one year in a separate directory. `--no-publish` never uploads:
 
 ```sh
-docker run --rm --init --read-only --cap-drop ALL --user 10001:10001 --memory 1536m \
+docker run --rm --init --read-only --cap-drop ALL --user 10030:10030 --memory 1536m \
   --memory-swap 1536m --cpus 1 --tmpfs /tmp:size=64m -e TMPDIR=/state/tmp \
   -e DVF_DUCKDB_MEMORY_LIMIT=900MB -e DVF_EPHEMERAL_RAW=1 -e DVF_SITE_URL="$SITE" \
   -v "$REHEARSAL_DIR:/state" "$DVF_IMAGE" weekly --state-dir /state \
