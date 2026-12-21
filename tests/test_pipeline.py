@@ -159,3 +159,36 @@ def test_rebuild_indicators_rewrites_only_the_indicator_files(tmp_path, monkeypa
     kpis = json.loads(gzip.decompress((exports / "kpis/2024.json.gz").read_bytes()))
     assert kpis["national"][0]["transaction_count"] == 1
     assert not list(exports.glob("dvf-indicators-*"))
+
+
+def test_archive_completes_a_served_half_year_without_comparing(tmp_path, monkeypatch):
+    import json
+    import src.main as cli
+
+    archive, exports = tmp_path / "archive", tmp_path / "exports"
+    archive.mkdir()
+    write_source(archive / "valeursfoncieres-2024.txt", "100000,00")
+    exports.mkdir()
+    published = {"years": ["2024"], "snapshots": {"2024": {
+        "version": 1, "source_name": "ValeursFoncieres-2024-S2.txt", "source_sha256": "0" * 64, "details": {}}}}
+    (exports / "manifest.json").write_text(json.dumps(published), encoding="utf-8")
+    registry = tmp_path / "source_files.csv"
+    half = tmp_path / "valeursfoncieres-2024-s2.txt"
+    write_source(half, "200000,00")
+    cli.register_source(half, registry, origin="datagouv")
+    monkeypatch.setattr(cli, "fetch_manifest", lambda url, root: json.loads(json.dumps(published)))
+    monkeypatch.setattr(cli, "drop_unpublished_versions", lambda *a: 0)
+    monkeypatch.setattr(cli, "merge_published_versions", lambda *a: 0)
+    monkeypatch.setattr(cli, "restore_snapshot_year", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no restore")))
+    monkeypatch.setattr(cli, "compare_snapshot_files", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no comparison")))
+    sent = []
+    monkeypatch.setattr(cli, "_publish", lambda args, run, before, paths: sent.append(paths))
+
+    arguments = [item for item in _archive_args(tmp_path, archive) if item != "--no-exports"]
+    assert main([*arguments, "--site-url", "http://store.invalid"]) == 0
+
+    manifest = json.loads((exports / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["snapshots"]["2024"]["version"] == 2
+    assert manifest["snapshots"]["2024"]["source_name"] == "valeursfoncieres-2024.txt"
+    assert "details/2024/version=2/75.parquet" in sent[0]
+    assert not any(path.startswith("history/") for path in sent[0])

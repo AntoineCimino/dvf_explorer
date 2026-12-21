@@ -66,7 +66,9 @@ def ingest_file(
     history_root: Path,
     url: str = "",
     last_modified: str = "",
+    compare: bool = True,
 ) -> tuple[bool, int, int]:
+    """Register and parse one source. ``compare`` records the row changes since the previous version."""
     checksum, _ = fingerprint(source)
     registry = read_registry(registry_path)
     year = millesime_from_name(source.name)
@@ -78,7 +80,8 @@ def ingest_file(
     if existing and snapshot_dir.exists():
         _audit_ingested_snapshot(source, parquet_root, year, version, checksum)
         return False, version, 0
-    if version > 1:
+    compare = compare and version > 1
+    if compare:
         previous_dir = parquet_root / f"millesime={year}" / f"version={version - 1}"
         if not previous_dir.exists():
             raise FileNotFoundError(
@@ -88,7 +91,7 @@ def ingest_file(
     outputs = parse_file(source, parquet_root, version=version)
     _audit_ingested_snapshot(source, parquet_root, year, version, checksum)
     event_count = 0
-    if version > 1:
+    if compare:
         history_file = history_root / f"millesime={year}" / f"versions={version - 1}-{version}" / "row_history.parquet"
         counts = compare_snapshot_files(
             parquet_root / f"millesime={year}" / f"version={version - 1}",
@@ -164,14 +167,17 @@ def _command_import_archive(args) -> int:
                 print(f"Already served as a full year: {staged.name} skipped.")
                 staged.unlink()
                 continue
-            if served and not (args.parquet / f"millesime={year}" / f"version={served['version']}").exists():
+            # Past this point a served year is a half year, and this file covers the full year. Comparing
+            # them would report every sale of the other semester as added: they were only not covered.
+            completes_half_year = bool(served) and not _is_half_year(staged.name)
+            if served and not completes_half_year and not (args.parquet / f"millesime={year}" / f"version={served['version']}").exists():
                 restore_snapshot_year(args.site_url, published, args.parquet, args.exports,
                                       year=year, version=int(served["version"]))
             raw_target = args.raw_dir / staged.name
             staged.replace(raw_target)
             changed, version, _ = ingest_file(
                 raw_target, origin="kdrive", registry_path=args.registry,
-                parquet_root=args.parquet, history_root=args.history,
+                parquet_root=args.parquet, history_root=args.history, compare=not completes_half_year,
             )
             if not changed and not published:
                 continue
