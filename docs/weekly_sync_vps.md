@@ -1,6 +1,6 @@
 # Weekly sync on the VPS
 
-Status: **prepared, not installed**. GitHub Actions remains the scheduled writer until the
+Status: **installed on 2026-12-21 with the timer disabled**; no secret and no publication yet. GitHub Actions remains the scheduled writer until the
 cutover below. Exactly one scheduler may be enabled at any time.
 
 | Item | Value |
@@ -26,8 +26,20 @@ automatically after the cutover: refresh it from the state when building a new i
 | 2022 compared with a version changed on 3% of rows | 148 s | 1.05 GiB anonymous | 551 MiB |
 | 2022 parcel locations | 18 s | no OOM kill | 182 MiB |
 
-Rebuilt files were byte-identical to the published ones. VPS figures are still to be
-recorded. A release changing all six years takes about 45 minutes on the PC; the job
+Rebuilt files were byte-identical to the published ones.
+
+VPS rehearsal, same day and limits, image `c030bb2`, full rebuild of 2022 without publishing:
+502 s, 0.5 GiB anonymous memory, no OOM kill, at least 2.2 GiB of host memory still available.
+All 102 rebuilt data files matched the public MD5s. `manifest.json` differed; it is regenerated
+by each run and its content was not compared. Free disk fell by 3.2 GiB, of which about 2.3 GiB
+remained after cleanup and coincided with an unrelated image build, leaving about 0.9 GiB for
+this job. Comparison with a changed version and uploads were not measured on the VPS.
+
+**Disk headroom is not sufficient yet.** The guard wants 20 times the archive size above the
+6 GiB reserve, so about 7.6 GiB free for 2022, and 6.1 GiB were free after the rehearsal. An
+unchanged week needs no such space, but a new release would stop with `disk_failed`.
+
+At the VPS speed, rebuilding six years takes about 50 minutes before comparisons; the job
 allows 175 minutes, and a stopped run resumes at the first unpublished year. The job
 refuses a file that could leave less than 6 GiB free.
 
