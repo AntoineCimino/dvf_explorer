@@ -11,6 +11,7 @@ production; a new source version has not yet been published to kDrive by this jo
 | State | `/srv/vps-jobs/dvf-weekly-sync/prod/state` (UID 10030), disposable |
 | Receipt | `state/receipt.json`, contract in [run_summary.md](run_summary.md) |
 | Data | kDrive, through a relay started for each run: [vps_hosting.md](vps_hosting.md) |
+| New data e-mail | `dvf-notify.service`, started after each run: one e-mail per batch of new versions on kDrive, with their paths and a check of the files |
 | Secret | None of its own; `/etc/vps-ops/jobs/dvf-weekly-sync/.env` holds only `DVF_IMAGE` |
 
 kDrive holds the durable copy. If the state directory is lost, the image's
@@ -93,3 +94,15 @@ is being closed, and was removed. The VPS timer is the only scheduler. The probe
 To pause the job, run `sudo systemctl disable --now job@dvf-weekly-sync.timer`, wait until the
 service and its container have stopped, and remove the two probe arguments. The site keeps serving
 the data already published. There is no other scheduler to fall back to.
+
+## E-mail about new data
+
+`dvf-notify.service` (`vps_ops`: `src/dvf_notify.py`) starts after each weekly run, even a failed one,
+which may already have published a year. It reads the manifest on kDrive, checks that the files are
+there and that the application serves them, then writes to the owner through the digest's mail
+account. Nothing new means no e-mail. Announced versions are kept in
+`/var/lib/dvf-notify/announced.json`; if the e-mail fails, the next run sends it. If that file is
+lost, the service fails until it is run once with `--baseline`.
+
+A manual import is announced by the next weekly run, or at once with
+`sudo systemctl start dvf-notify.service`.
