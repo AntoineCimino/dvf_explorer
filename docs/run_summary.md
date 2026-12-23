@@ -21,6 +21,33 @@ It contains status codes and counts only: no path, URL, token or exception text.
   public. This raises `alert` every week until the source changes or the owner decides.
 - `geography_published`: parcel-location publications uploaded.
 
+## Run ledger
+
+The same run appends a `start` and an `end` line to `<state-dir>/runs.jsonl` (`--ledger` to change it), mode
+0644, with the job id `dvf-explorer-weekly-sync@dvf_explorer`. Like the receipt it holds counts and fixed
+sentences only. The `end` line has one entry per step declared in `jobs.yaml`, counted in yearly files of the
+official source; a year already published counts as complete at every step.
+
+| Step | Stage | What the code does |
+| --- | --- | --- |
+| `collect` | collect | list the yearly files, compare them with the published versions, check the disk, download the changed ones |
+| `store` | bronze | parse a downloaded file to one Parquet per department and audit it against the source |
+| `compare` | silver | record the rows added, changed or removed since the previous version |
+| `publish` | gold | build the exports of the year and upload them, manifest last |
+| `locations` | gold | parcel-location files: download, build the lookups, upload |
+
+The step where a run stops is `error` (or `interrupted`); later steps are `skipped` and count the files they
+could not receive under `upstream_missing`. `alert` is set on `collect` for a source that returned to an older
+file and on `compare` for rows that disappeared. `collect` carries the date of the newest official file; it
+is `quiet` (never stale: the source publishes twice a year) whenever everything the source offers is published,
+and not `quiet` only when the run failed or stopped before that. Its sentence tells the two good cases apart:
+"N yearly files updated and published." or "Nothing new at the source.". If the source cannot be listed, the steps have no counts.
+The sentence of a failed step names what failed: the official source, the published list, disk space, a
+download, or the step itself. A failure after every step has run (tidying up) leaves the steps as they are.
+
+The ledger is a report only: if it cannot be written, a warning goes to stderr and the run, its exit code
+and its receipt are unchanged.
+
 ## Consumers
 
 - **VPS:** the `vps_ops` health probe validates the receipt and Dev Monitor renders it.

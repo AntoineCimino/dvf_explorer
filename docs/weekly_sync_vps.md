@@ -10,6 +10,7 @@ production; a new source version has not yet been published to kDrive by this jo
 | Definition | `vps_ops`: `compose/jobs/dvf-weekly-sync.yml`, `systemd/job-dvf-weekly-sync.conf` |
 | State | `/srv/vps-jobs/dvf-weekly-sync/prod/state` (UID 10030), disposable |
 | Receipt | `state/receipt.json`, contract in [run_summary.md](run_summary.md) |
+| Run ledger | `state/runs.jsonl`, one line per run with a result per step ([run_summary.md](run_summary.md)); not read by the probe until it is given `--ledger dvf-explorer-weekly-sync@dvf_explorer=/srv/vps-jobs/dvf-weekly-sync/prod/state/runs.jsonl` |
 | Data | kDrive, through a relay started for each run: [vps_hosting.md](vps_hosting.md) |
 | New data e-mail | `dvf-notify.service`, started after each run: one e-mail per batch of new versions on kDrive, with their paths and a check of the files |
 | Secret | None of its own; `/etc/vps-ops/jobs/dvf-weekly-sync/.env` holds only `DVF_IMAGE` |

@@ -4,7 +4,42 @@ jobs:
     name: DVF weekly data.gouv sync
     description: "Checks data.gouv.fr for a new version of the property-sales files (DVF) and records every added, changed or removed row in the history database."
     location: vps
-    vps_job: dvf-weekly-sync  # the VPS probe supplies the digest row from the run receipt (docs/run_summary.md)
+    # Today the VPS probe supplies the digest row from the run receipt (docs/run_summary.md). The run also
+    # writes the steps below to its ledger (docs/run_summary.md, "Run ledger"); once the probe forwards that
+    # ledger, remove `vps_job` so that the steps become the digest rows.
+    vps_job: dvf-weekly-sync
+    chain: sales
+    steps:
+      - id: collect
+        name: Check the official sales files
+        stage: collect
+        description: "Looks for a new version of each yearly sales file at the official source and downloads the changed ones."
+        expect: "Every yearly file checked each Monday; changed ones downloaded"
+        status_rule: "Alert when the source returns to an older file, error when a file cannot be checked or downloaded, OK again at the next complete check."
+      - id: store
+        name: Keep a verified copy of each file
+        stage: bronze
+        description: "Stores each new yearly file as a versioned copy and verifies it against the original."
+        expect: "Every new yearly file stored and verified against the original"
+        status_rule: "Error when a copy cannot be stored or fails its verification, OK again once it is stored."
+      - id: compare
+        name: Record what changed
+        stage: silver
+        description: "Compares each new yearly file with its previous version and records every added, changed or removed sale."
+        expect: "Every added, changed or removed sale recorded for each new file"
+        status_rule: "Alert when sales disappeared from the source, error when the comparison fails, OK again at the next clean run."
+      - id: publish
+        name: Publish the sales on the site
+        stage: gold
+        description: "Builds the files the site serves for each new yearly file and puts them online."
+        expect: "Every yearly file online at its latest official version"
+        status_rule: "Error when a file cannot be put online, the site then keeps the previous version; OK again once it is published."
+      - id: locations
+        name: Publish the parcel locations
+        stage: gold
+        description: "Puts online the map position of the parcels of each year, for the map of the site."
+        expect: "Map positions online for every year the source offers"
+        status_rule: "Error when the positions of a year cannot be put online, the map then keeps the previous ones; OK again once published."
     schedule: Mondays 12:05 Europe/Paris
     # one week + 12h margin
     sanity: {max_age_hours: 180, max_run_hours: 2}

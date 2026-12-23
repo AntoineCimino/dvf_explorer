@@ -67,8 +67,12 @@ def ingest_file(
     url: str = "",
     last_modified: str = "",
     compare: bool = True,
+    on_stored=None,
 ) -> tuple[bool, int, int]:
-    """Register and parse one source. ``compare`` records the row changes since the previous version."""
+    """Register and parse one source. ``compare`` records the row changes since the previous version.
+
+    ``on_stored`` is called once the parsed copy has passed its audit, before any comparison.
+    """
     checksum, _ = fingerprint(source)
     registry = read_registry(registry_path)
     year = millesime_from_name(source.name)
@@ -90,6 +94,8 @@ def ingest_file(
 
     outputs = parse_file(source, parquet_root, version=version)
     _audit_ingested_snapshot(source, parquet_root, year, version, checksum)
+    if on_stored:
+        on_stored()
     event_count = 0
     if compare:
         history_file = history_root / f"millesime={year}" / f"versions={version - 1}-{version}" / "row_history.parquet"
@@ -384,6 +390,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         current = newest.get(publication.millesime)
         if current is None or _preference(publication) > _preference(current):
             newest[publication.millesime] = publication
+    run.expect(len(newest), max((item.last_modified for item in newest.values()), default=""))
     changed = False
     for publication in newest.values():
         year = str(publication.millesime)
@@ -391,6 +398,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         run.add(years_checked=1)
         if not forced and _keeps_full_year(publication.name, (published or {}).get("snapshots", {}).get(year, {})):
             run.add(years_skipped=1)
+            run.next_unit()
             print(f"Kept the full year {year}: {publication.name} covers only one semester.")
             continue
         described = [
@@ -400,6 +408,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         ]
         if not forced and any(_is_settled(published, row) for row in described):
             run.add(years_skipped=1, years_withdrawn=not any(_is_published(published, row) for row in described))
+            run.next_unit()
             print(f"Unchanged: {publication.name} (source metadata matches the published version)")
             continue
 
@@ -408,6 +417,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
         run.enter("download")
         source = download_publication(publication, args.raw_dir / "datagouv")
         run.add(files_downloaded=1)
+        run.advance("store")
         run.enter("processing")
         checksum, _ = fingerprint(source)
         registry = read_registry(args.registry)
@@ -425,6 +435,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
                     url=publication.registry_url, last_modified=publication.last_modified,
                 )
                 run.add(years_skipped=1, years_withdrawn=bool(args.site_url) and not _is_published(published, known))
+                run.next_unit()
                 print(f"Unchanged: {publication.name}")
                 _drop_raw(source)
                 continue
@@ -444,7 +455,9 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
             source, origin="datagouv", registry_path=args.registry,
             parquet_root=args.parquet, history_root=args.history,
             url=publication.registry_url, last_modified=publication.last_modified,
+            on_stored=lambda: run.advance("compare"),
         )
+        run.advance("publish")
         metadata = next(row for row in read_registry(args.registry) if row["sha256"] == checksum)
         result = generate_year_exports(
             args.parquet, args.exports, year=int(year), version=version,
@@ -466,6 +479,7 @@ def _command_sync(args, run: RunReceipt | None = None) -> int:
             published = _publish(args, run, published, files)
             run.add(years_published=1, rows_added=counts.get("added", 0),
                     rows_changed=counts.get("modified", 0), rows_removed=counts.get("removed", 0))
+        run.next_unit(published=bool(args.site_url) and not args.no_publish)
 
     if not changed:
         print("No source changed; no exports were uploaded.")
@@ -498,9 +512,11 @@ def _command_restore(args) -> int:
 def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
     run = run or RunReceipt()
     run.enter("geography")
+    run.locations()
     publications = discover_geography_publications(args.geo_api)
     if not publications:
         raise RuntimeError("The official geolocation dataset API returned no DVF resources")
+    run.locations(len(publications))
     if args.dry_run:
         for publication in publications:
             print(f"{publication.period} · {publication.filesize or 'unknown size'} bytes · updated {publication.last_modified or 'unknown'}")
@@ -536,6 +552,7 @@ def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
             year_key = str(publication.year)
             old = current.get(year_key, {})
             if _keeps_full_year(publication.period, {"period": old["period"]} if old.get("period") else {}):
+                run.location_done()
                 print(f"Kept the full-year geography: {publication.period} covers only one semester.")
                 continue
             if (
@@ -547,6 +564,7 @@ def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
                 and isinstance(old.get("details"), dict)
                 and old.get("details")
             ):
+                run.location_done()
                 print(f"Unchanged geography: {publication.period}")
                 continue
 
@@ -569,6 +587,7 @@ def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
                     current[year_key] = updated
                     metadata_changed = True
                 source.unlink()
+                run.location_done()
                 print(f"Geography bytes unchanged: {publication.period}")
                 continue
 
@@ -620,6 +639,7 @@ def _command_sync_geography(args, run: RunReceipt | None = None) -> int:
             current[year_key] = entry
             commit([source_relative, *details.values()])
             run.add(geography_published=1)
+            run.location_done()
             metadata_changed = False  # Already part of the manifest just published.
             published_any = True
             rate = 100 * coverage["coverage_rate"]
@@ -656,7 +676,7 @@ def _command_weekly(args) -> int:
         except BlockingIOError:
             print("Another refresh already uses this state directory.", file=sys.stderr)
             return 75
-        run = RunReceipt(args.receipt or state / "receipt.json")
+        run = RunReceipt(args.receipt or state / "receipt.json", args.ledger or state / "runs.jsonl")
         run.start()
         previous_handler = signal.signal(signal.SIGTERM, terminate)
         try:
@@ -666,6 +686,7 @@ def _command_weekly(args) -> int:
             _command_sync(args, run)
             if not args.no_publish:
                 _command_sync_geography(args, run)
+            run.wrap_up()
             if args.prune_published:
                 for directory in (args.raw_dir, args.parquet, args.history):
                     shutil.rmtree(directory, ignore_errors=True)
@@ -770,6 +791,7 @@ def main(argv=None):
     weekly.add_argument("--state-dir", type=Path, required=True)
     weekly.add_argument("--seed-registry", type=Path, help="initial registry for an empty state directory")
     weekly.add_argument("--receipt", type=Path, help="defaults to <state-dir>/receipt.json")
+    weekly.add_argument("--ledger", type=Path, help="run ledger for the daily digest; defaults to <state-dir>/runs.jsonl")
     _add_run_options(weekly)
     weekly.set_defaults(func=_command_weekly)
 

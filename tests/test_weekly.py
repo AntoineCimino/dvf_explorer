@@ -297,3 +297,216 @@ def test_live_indicators_stay_unchanged_when_a_version_fails_to_upload(world):
     assert world.run() == 0
     assert world.host.objects["kpis/2024.json.gz"] != before["kpis/2024.json.gz"]
     assert world.host.puts[-1] == "manifest.json"
+
+
+SHARED_LEDGER = Path(__file__).resolve().parents[3] / "devtools/dev_monitor/src/ledger.py"
+
+
+def shared_ledger():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("shared_ledger", SHARED_LEDGER)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["shared_ledger"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def ledger_end(world):
+    """The last end record of the run ledger, as {step id: (status, complete, failed, not attempted)}."""
+    records = [json.loads(line) for line in (world.state / "runs.jsonl").read_text().splitlines()]
+    end = [record for record in records if record["event"] == "end"][-1]
+    assert end["job_id"] == "dvf-explorer-weekly-sync@dvf_explorer"
+    assert [record["event"] for record in records if record["run_id"] == end["run_id"]] == ["start", "end"]
+    if SHARED_LEDGER.is_file():  # the shared contract of the parent workspace, when developed inside it
+        assert shared_ledger().result_problems(steps=end["steps"]) == [], end["steps"]
+    steps = {}
+    for step in end["steps"]:
+        units = step.get("units")
+        if units:
+            counts = [units[key] for key in ("complete", "partial", "failed", "not_attempted")]
+            assert sum(counts) == units["total"] and min(counts) >= 0, units
+        steps[step["id"]] = (step["status"], *((units["complete"], units["failed"], units["not_attempted"]) if units else ()))
+    return end, steps
+
+
+def test_ledger_reports_each_step_in_yearly_files(world):
+    assert world.run() == 0
+    end, steps = ledger_end(world)
+    assert (end["status"], end["exit_code"], end["message"]) == ("ok", 0, "New official sales data is published.")
+    assert steps == {"collect": ("ok", 2, 0, 0), "store": ("ok", 2, 0, 0), "compare": ("ok", 2, 0, 0),
+                     "publish": ("ok", 2, 0, 0), "locations": ("ok", 1, 0, 0)}
+    assert world.run() == 0
+    end, steps = ledger_end(world)
+    assert end["message"] == "The published sales data is up to date."
+    assert steps["publish"] == ("ok", 2, 0, 0)
+    assert stat_mode(world.state / "runs.jsonl") == 0o644
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
+def test_ledger_names_the_step_that_stopped_and_what_it_blocked(world):
+    world.host.fail_on = "details/2023/"  # 2024 is published first, then the upload of 2023 fails
+    assert world.run() == 1
+    end, steps = ledger_end(world)
+    assert (end["status"], end["exit_code"], end["message"]) == ("error", 1, "A yearly file could not be published.")
+    assert steps == {"collect": ("ok", 2, 0, 0), "store": ("ok", 2, 0, 0), "compare": ("ok", 2, 0, 0),
+                     "publish": ("error", 1, 1, 0), "locations": ("skipped",)}
+
+    world.host.fail_on = None
+    assert world.run("--min-free-gib", "1000000") == 1  # stops before the download of 2023
+    end, steps = ledger_end(world)
+    assert steps == {"collect": ("error", 1, 1, 0), "store": ("skipped", 1, 0, 1), "compare": ("skipped", 1, 0, 1),
+                     "publish": ("skipped", 1, 0, 1), "locations": ("skipped",)}
+    assert end["steps"][1]["units"]["reasons"] == {"upstream_missing": 1}
+
+
+def test_ledger_of_a_source_that_cannot_be_listed_has_no_counts(world, monkeypatch):
+    def unreachable(_api):
+        raise RuntimeError("HTTP 503 from https://example.invalid/private")
+    monkeypatch.setattr(cli, "discover_publications", unreachable)
+    assert world.run() == 1
+    end, steps = ledger_end(world)
+    assert steps == {"collect": ("error",), "store": ("skipped",), "compare": ("skipped",),
+                     "publish": ("skipped",), "locations": ("skipped",)}
+    assert "http" not in json.dumps(end).lower()
+
+
+def test_ledger_alerts_and_single_end_on_termination(world, monkeypatch):
+    assert world.run() == 0
+    world.prices[2024], world.stamps[2024] = "250000,00", "b"
+    assert world.run() == 0
+    world.prices[2024], world.stamps[2024] = "200000,00", "c"
+    assert world.run() == 0
+    end, steps = ledger_end(world)
+    assert (end["status"], steps["collect"]) == ("alert", ("alert", 2, 0, 0))
+    assert "older file" in end["message"]
+
+    def terminated(*_):
+        os.kill(os.getpid(), signal.SIGTERM)
+        signal.pause()
+    world.stamps[2024] = "d"
+    monkeypatch.setattr(cli, "download_publication", terminated)
+    assert world.run() == 1
+    end, steps = ledger_end(world)
+    assert (end["status"], steps["collect"][0], steps["store"][0]) == ("interrupted", "interrupted", "skipped")
+
+
+def test_ledger_follows_the_shared_job_report_contract(world):
+    """Checked against the validator of the parent workspace when this repository is developed inside it."""
+    validator = Path(__file__).resolve().parents[3] / "devtools/dev_monitor/src/ledger.py"
+    if not validator.is_file():
+        pytest.skip("shared ledger validator not available")
+    world.host.fail_on = "details/2023/"
+    assert world.run() == 1
+    world.host.fail_on = None
+    assert world.run() == 0
+    assert world.run("--no-publish", "--force-year", "2023") == 0
+    _, steps = ledger_end(world)
+    assert (steps["publish"], steps["locations"]) == (("skipped", 0, 0, 1), ("skipped",))
+    result = subprocess.run([sys.executable, str(validator), "validate", str(world.state / "runs.jsonl")],
+                            capture_output=True, text=True)
+    assert (result.returncode, result.stdout.strip()) == (0, "valid"), result.stdout
+
+
+@pytest.mark.parametrize("moment", ["always", "end"])
+def test_unwritable_ledger_never_changes_the_run(world, monkeypatch, capsys, moment):
+    from src import receipt as receipt_module
+    ledger = world.state / "ledger-is-a-directory"
+    if moment == "always":
+        ledger.mkdir(parents=True)
+    else:
+        calls, real = [], os.fchmod
+
+        def refuse_the_second(descriptor, mode):
+            calls.append(mode)
+            if len(calls) > 1:
+                raise PermissionError("read-only")
+            real(descriptor, mode)
+        monkeypatch.setattr(receipt_module.os, "fchmod", refuse_the_second)
+    assert world.run("--ledger", str(ledger)) == 0
+    assert (world.receipt()["status"], world.receipt()["counters"]["years_published"]) == ("ok", 2)
+    assert "Run ledger not written" in capsys.readouterr().err
+
+
+def test_unwritable_ledger_keeps_the_interruption(world, monkeypatch):
+    ledger = world.state / "ledger-is-a-directory"
+    ledger.mkdir(parents=True)
+
+    def terminated(*_):
+        os.kill(os.getpid(), signal.SIGTERM)
+        signal.pause()
+    monkeypatch.setattr(cli, "download_publication", terminated)
+    assert world.run("--ledger", str(ledger)) == 1
+    assert (world.receipt()["status"], world.receipt()["error_code"]) == ("error", "interrupted")
+
+
+def test_units_add_up_when_the_last_location_commit_fails(world):
+    assert world.run() == 0
+    world.geography = [GeographyPublication(2024, "2024", "g.csv.gz", "DVF 2024", "https://static.data.gouv.fr/g", "g",
+                                            "c", "", "", 1)]  # same bytes, new source date: one final commit
+    world.host.fail_on = "manifest.json"
+    assert world.run() == 1
+    end, steps = ledger_end(world)
+    assert (end["status"], steps["locations"], steps["publish"]) == ("error", ("error", 1, 0, 0), ("ok", 2, 0, 0))
+
+
+@pytest.mark.parametrize("options", [(), ("--no-publish", "--force-year", "2023")])
+def test_units_add_up_when_stopped_while_tidying_up(world, monkeypatch, options):
+    assert world.run() == 0
+    real = shutil.rmtree
+
+    def stopped_on_parquet(path, *args, **kwargs):
+        if Path(path) == world.state / "parquet":
+            os.kill(os.getpid(), signal.SIGTERM)
+            signal.pause()
+        real(path, *args, **kwargs)
+    monkeypatch.setattr(cli.shutil, "rmtree", stopped_on_parquet)
+    assert world.run("--prune-published", *options) == 1
+    end, steps = ledger_end(world)
+    assert end["status"] == "interrupted"
+    assert steps["collect"] == ("ok", len(options) and 1 or 2, 0, 0)
+
+
+def test_published_data_is_never_stale_whatever_the_age_of_the_official_file(world):
+    fresh = {"as_of": "2026-06-16T08:00:00+00:00", "target_hours": 180, "quiet": True}
+    world.stamps = {2023: "2026-06-15T08:00:00+00:00", 2024: "2026-06-16T08:00:00+00:00"}
+    assert world.run() == 0
+    end, _ = ledger_end(world)
+    assert (end["steps"][0]["fresh"], end["steps"][0]["message"]) == (fresh, "2 yearly files updated and published.")
+    assert world.run() == 0
+    end, _ = ledger_end(world)
+    assert (end["steps"][0]["fresh"], end["steps"][0]["message"]) == (fresh, "Nothing new at the source.")
+
+    world.prices[2024], world.stamps[2024] = "250000,00", "2026-10-16T08:00:00+00:00"
+    world.host.fail_on = "details/2024/"  # the source offers a newer file that this run fails to publish
+    assert world.run() == 1
+    end, _ = ledger_end(world)
+    assert end["steps"][0]["fresh"] == {"as_of": "2026-10-16T08:00:00+00:00", "target_hours": 180}
+    world.host.fail_on = None
+    assert world.run() == 0
+    end, _ = ledger_end(world)
+    assert end["steps"][0]["fresh"]["quiet"] is True
+    assert end["steps"][0]["message"] == "1 yearly file updated and published."
+
+
+def test_failure_sentence_names_what_failed(world, monkeypatch):
+    assert world.run() == 0
+    world.stamps[2023] = "b"
+    assert world.run("--min-free-gib", "1000000") == 1
+    disk, _ = ledger_end(world)
+    del world.host.objects["manifest.json"]
+    assert world.run() == 1
+    manifest, _ = ledger_end(world)
+
+    def unreachable(_api):
+        raise RuntimeError("HTTP 503")
+    monkeypatch.setattr(cli, "discover_publications", unreachable)
+    assert world.run() == 1
+    source, _ = ledger_end(world)
+    assert [end["message"] for end in (disk, manifest, source)] == [
+        "There is not enough free disk space to process a yearly file.",
+        "The list of what is already published could not be read.",
+        "The official source could not be reached."]
+    assert {end["steps"][0]["status"] for end in (disk, manifest, source)} == {"error"}
