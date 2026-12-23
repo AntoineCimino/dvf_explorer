@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { COLUMNS, defaultColumns, fieldText, parseColumns } from "../src/columns.ts";
-import { SALE_FIELD_LABELS, address, buildSale, currentValue, groupSales, type Row } from "../src/sales.ts";
+import { SALE_FIELD_LABELS, address, buildSale, currentValue, groupSales, placeName, saleKind, type Row } from "../src/sales.ts";
 
 const base: Row = {
   date_mutation: "2024-03-01", nature_mutation: "Vente", valeur_fonciere: 300000, no_voie: "5", btq: "B", type_voie: "AV",
@@ -82,4 +82,27 @@ test("published values and links shared earlier", () => {
   assert.equal(fieldText("lot_1", " "), null);
   assert.equal(currentValue("Local industriel, commercial ou assimilé"), "Local industriel. commercial ou assimilé");
   assert.equal(currentValue("Maison"), "Maison");
+});
+
+test("each sale has one property type on the page", () => {
+  assert.equal(saleKind(buildSale("k", [flat, cellar])), "flat");
+  assert.equal(saleKind(buildSale("k", [house])), "house");
+  assert.equal(saleKind(buildSale("k", [{ ...base, type_local: "Local industriel. commercial ou assimilé", surface_reelle_bati: 80 }])), "premises");
+  assert.equal(saleKind(buildSale("k", [{ ...base, nature_culture: "VI", surface_terrain: 800 }])), "land");
+  assert.equal(saleKind(buildSale("k", [cellar])), "other", "outbuildings alone");
+  assert.equal(saleKind(buildSale("k", [flat, house])), "other", "several types");
+  assert.equal(saleKind(buildSale("k", [{ ...base, nature_mutation: "Vente en l'état futur d'achèvement" }])), "other", "type not published");
+});
+
+test("places of the published list are written as they are read", () => {
+  assert.equal(placeName("BORDEAUX"), "Bordeaux");
+  assert.equal(placeName("BORDEAUX · section BY"), "Bordeaux, section BY");
+  assert.equal(placeName("PARIS 01"), "Paris 1er");
+  assert.equal(placeName("AIRE-SUR-L'ADOUR"), "Aire-sur-l’Adour");
+  assert.equal(placeName("AIGUILLON-SUR-MER (L')"), "L’Aiguillon-sur-Mer");
+  assert.equal(placeName("HAVRE (LE)"), "Le Havre");
+  assert.equal(placeName("SABLES-D'OLONNE (LES)"), "Les Sables-d’Olonne");
+  assert.equal(placeName("66 Cours de l'Argonne 33000 Bordeaux"), "66 Cours de l’Argonne, 33000 Bordeaux", "an address keeps the words of the address service, with the typography of the site");
+  assert.equal(placeName("Rue Sainte-Catherine, 33000 Bordeaux"), "Rue Sainte-Catherine, 33000 Bordeaux", "a comma is not added twice");
+  assert.equal(placeName("Saint-Émilion"), "Saint-Émilion");
 });

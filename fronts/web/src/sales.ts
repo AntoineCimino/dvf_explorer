@@ -41,8 +41,8 @@ export type Sale = {
 
 export const SALE_FIELD_LABELS = [
   ["no_disposition", "Disposition"],
-  ["date_mutation", "Date de mutation"],
-  ["nature_mutation", "Nature de la mutation"],
+  ["date_mutation", "Date de la transaction"],
+  ["nature_mutation", "Nature de la transaction"],
   ["valeur_fonciere", "Valeur foncière"],
   ["no_voie", "Numéro de voie"],
   ["btq", "Indice de répétition"],
@@ -117,7 +117,8 @@ const LAND_USES: Record<string, string> = {
 };
 export const landUse = (code: unknown) => LAND_USES[text(code)] ?? text(code);
 
-const STREET_TYPES: Record<string, string> = {
+/** Street types as DVF abbreviates them, and as they are read. */
+export const STREET_TYPES: Record<string, string> = {
   ALL: "allée", AV: "avenue", BD: "boulevard", CAMI: "cami", CHE: "chemin", CHEM: "chemin", CHS: "chaussée",
   CITE: "cité", CLOS: "clos", COR: "corniche", COTE: "côte", COUR: "cour", CRS: "cours", CTRE: "centre", DOM: "domaine",
   ESP: "esplanade", FG: "faubourg", GAL: "galerie", HAM: "hameau", HLM: "HLM", IMP: "impasse", LOT: "lotissement",
@@ -141,6 +142,19 @@ export function properCase(value: unknown, startsSentence = false) {
 /** "PARIS 07" → "Paris 7e". */
 export const cityName = (value: unknown) => properCase(value, true)
   .replace(/^(Paris|Lyon|Marseille) 0?(\d+)$/, (_, city, number) => `${city} ${number}${number === "1" ? "er" : "e"}`);
+
+/**
+ * A place of the published list as it is read: "BORDEAUX · section BY" → "Bordeaux, section BY",
+ * "AIGUILLON-SUR-MER (L')" → "L’Aiguillon-sur-Mer". An address returned by the address service is
+ * already written properly: its words are kept as they are.
+ */
+export function placeName(label: string) {
+  const [city, section] = label.split(" · section ");
+  // From the address service: only the typography of the site is applied ("66 Cours de l’Argonne, 33000 Bordeaux").
+  if (city !== city.toUpperCase()) return label.replaceAll("'", "’").replace(/([^,]) (\d{5}) (?=\S)/, "$1, $2 ");
+  const name = cityName(city.replace(/^(.+?) \((L'|LE|LA|LES)\)$/, (_, rest, article) => article.endsWith("'") ? `${article}${rest}` : `${article} ${rest}`));
+  return section ? `${name}, section ${section}` : name;
+}
 
 export function postcode(value: unknown) {
   const code = text(value);
@@ -260,6 +274,32 @@ export function groupSales(rows: Row[], keys: string[]): Sale[] {
   });
 }
 
+/* ---------- Property types on the page ---------- */
+
+/** One colour and one icon each. "other": outbuildings alone, several types, or a type DVF does not give. */
+export type Kind = "flat" | "house" | "premises" | "land" | "other";
+export const KINDS: Array<[Kind, string]> = [
+  ["flat", "Appartement"], ["house", "Maison"], ["premises", "Local commercial ou industriel"], ["land", "Terrain"],
+  ["other", "Dépendance, plusieurs types ou type non publié"],
+];
+/** Type of a building as DVF writes it. */
+export const kindOfType = (type: string): Kind => type === "Appartement" ? "flat" : type === "Maison" ? "house" : "premises";
+
+export function saleKind(sale: Sale): Kind {
+  const types = new Set(sale.units.filter((unit) => isBuilding(unit.type)).map((unit) => unit.type));
+  if (types.size > 1) return "other";
+  if (types.size === 1) return kindOfType([...types][0]);
+  return !sale.units.length && sale.rows.some((row) => text(row.nature_culture)) ? "land" : "other";
+}
+
+/** Metres between two points given as [latitude, longitude]. */
+export function metresBetween([fromLatitude, fromLongitude]: [number, number], [toLatitude, toLongitude]: [number, number]) {
+  const radians = (degrees: number) => degrees * Math.PI / 180;
+  const half = Math.sin(radians(toLatitude - fromLatitude) / 2) ** 2
+    + Math.cos(radians(fromLatitude)) * Math.cos(radians(toLatitude)) * Math.sin(radians(toLongitude - fromLongitude) / 2) ** 2;
+  return 2 * 6_371_008.8 * Math.asin(Math.sqrt(half));
+}
+
 /* ---------- Queries ---------- */
 
 export type SortColumn = "date_mutation" | "address" | "commune" | "nature_mutation" | "type_local"
@@ -295,21 +335,15 @@ const MEASURES: Partial<Record<SortColumn, string>> = {
   surface_reelle_bati: "built", nombre_pieces_principales: "rooms", surface_terrain: "land", price_per_m2: "price_per_m2",
 };
 
-/** Keys of one page of sales, or of all of them. Totals follow the same rules as `buildSale`. */
-export function pageSql(source: string, conditions: Conditions, sort: Sort, limit?: number, offset = 0) {
-  const page = limit === undefined ? "" : `LIMIT ${limit} OFFSET ${offset}`;
-  const simple = SIMPLE_SORTS[sort.column];
-  if (simple && !conditions.totals.length) {
-    return `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
-      FROM ${source} ${where(conditions.sale)} GROUP BY ${GROUP_SQL} ${having(conditions.row)}
-      ORDER BY ${simple} ${sort.direction} NULLS LAST, date_mutation DESC, sale_key ${page}`;
-  }
-  return `WITH kept AS (
+/** One line per sale kept by the conditions (`matched`), with its land (`lands`) and its buildings (`buildings`). */
+function selection(source: string, conditions: Conditions, simple?: string) {
+  return `kept AS (
       SELECT ${SALE_KEY_SQL} AS sale_key, date_mutation, nature_mutation, valeur_fonciere, insee_code, commune, code_postal,
         type_voie, ${PROPERTY_SQL}, ${LAND_SQL}
       FROM ${source} ${where(conditions.sale)}),
     matched AS (
       SELECT sale_key, any_value(date_mutation) AS date_mutation, any_value(insee_code) AS insee_code,
+        any_value(nature_mutation) AS nature, any_value(valeur_fonciere) AS sale_price,
         ${simple ? (/\(/.test(simple) ? simple : `any_value(${simple})`) : "NULL"} AS simple
       FROM kept GROUP BY sale_key ${having(conditions.row)}),
     lands AS (
@@ -319,16 +353,77 @@ export function pageSql(source: string, conditions: Conditions, sort: Sort, limi
       SELECT sale_key, any_value(valeur_fonciere) AS price, ${PROPERTY_SQL}, count(*) AS copies
       FROM kept WHERE ${BUILDING_SQL} GROUP BY sale_key, ${PROPERTY_SQL}, ${LAND_SQL}),
     properties AS (
-      SELECT sale_key, any_value(price) AS price, surface_reelle_bati AS surface, nombre_pieces_principales AS rooms, max(copies) AS copies
+      SELECT sale_key, any_value(price) AS price, type_local AS kind, surface_reelle_bati AS surface,
+        nombre_pieces_principales AS rooms, max(copies) AS copies
       FROM copies GROUP BY sale_key, ${PROPERTY_SQL}),
     buildings AS (
       SELECT sale_key, nullif(sum(copies * surface), 0) AS built, nullif(sum(copies * rooms), 0) AS rooms,
-        CASE WHEN sum(copies) = 1 THEN nullif(any_value(price), 0) / nullif(sum(surface), 0) END AS price_per_m2
-      FROM properties GROUP BY sale_key)
+        CASE WHEN sum(copies) = 1 THEN nullif(any_value(price), 0) / nullif(sum(surface), 0) END AS price_per_m2,
+        CASE WHEN sum(copies) = 1 THEN any_value(kind) END AS kind
+      FROM properties GROUP BY sale_key)`;
+}
+
+/** Keys of one page of sales, or of all of them. Totals follow the same rules as `buildSale`. */
+export function pageSql(source: string, conditions: Conditions, sort: Sort, limit?: number, offset = 0) {
+  const page = limit === undefined ? "" : `LIMIT ${limit} OFFSET ${offset}`;
+  const simple = SIMPLE_SORTS[sort.column];
+  if (simple && !conditions.totals.length) {
+    return `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
+      FROM ${source} ${where(conditions.sale)} GROUP BY ${GROUP_SQL} ${having(conditions.row)}
+      ORDER BY ${simple} ${sort.direction} NULLS LAST, date_mutation DESC, sale_key ${page}`;
+  }
+  return `WITH ${selection(source, conditions, simple)}
     SELECT sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
     FROM matched LEFT JOIN lands USING (sale_key) LEFT JOIN buildings USING (sale_key) ${where(conditions.totals)}
     ORDER BY ${MEASURES[sort.column] ?? "simple"} ${sort.direction} NULLS LAST, date_mutation DESC, sale_key ${page}`;
 }
+
+/** Price per square metre of one property type over the whole selection. */
+export type KindFigures = { kind: Kind; used: number; median: number; low: number; high: number };
+
+/**
+ * Median and middle half of the price per square metre, per property type, over every sale of the
+ * selection. Same rule as the list: only sales with exactly one building have a price per square metre.
+ * `marketOnly` leaves out exchanges and expropriations, whose prices are not market prices.
+ */
+export function figuresSql(source: string, conditions: Conditions, marketOnly: boolean) {
+  return `WITH ${selection(source, conditions)}
+    SELECT kind, count(*) AS used, median(price_per_m2) AS median,
+      quantile_cont(price_per_m2, 0.25) AS low, quantile_cont(price_per_m2, 0.75) AS high
+    FROM matched LEFT JOIN lands USING (sale_key) LEFT JOIN buildings USING (sale_key)
+    ${where([...conditions.totals, "price_per_m2 IS NOT NULL", ...(marketOnly ? ["nature NOT IN ('Echange', 'Expropriation')"] : [])])}
+    GROUP BY kind ORDER BY used DESC, kind`;
+}
+
+export function toFigures(rows: Row[]): KindFigures[] {
+  const byKind = new Map<Kind, KindFigures>();
+  for (const row of rows) {
+    const kind = kindOfType(text(row.kind));
+    // Shops, offices and workshops are one type on the page: only the largest group is kept.
+    if (!byKind.has(kind)) byKind.set(kind, { kind, used: Number(row.used), median: Number(row.median), low: Number(row.low), high: Number(row.high) });
+  }
+  return [...byKind.values()];
+}
+
+/* ---------- Around a point ---------- */
+
+/** The parcel identifier used by the published positions. */
+const parcelKeySql = (table = "") => `${table}insee_code || lpad(coalesce(nullif(${table}prefixe_section, ''), '0'), 3, '0')
+  || lpad(coalesce(${table}section, ''), 2, '0') || lpad(coalesce(${table}no_plan, ''), 4, '0')`;
+
+/** Parcels whose published position is within `metres` of a point. Positions exist from July 2021. */
+export function nearParcelsSql(geography: string, latitude: number, longitude: number, metres: number) {
+  const north = metres / 111_320;
+  const east = metres / (111_320 * Math.cos(latitude * Math.PI / 180));
+  return `SELECT DISTINCT parcel_key FROM ${geography}
+    WHERE latitude BETWEEN ${latitude - north} AND ${latitude + north} AND longitude BETWEEN ${longitude - east} AND ${longitude + east}
+      AND 2 * 6371008.8 * asin(sqrt(pow(sin(radians(latitude - ${latitude}) / 2), 2)
+        + cos(radians(${latitude})) * cos(radians(latitude)) * pow(sin(radians(longitude - ${longitude}) / 2), 2))) <= ${metres}`;
+}
+
+/** Condition on one row: its parcel is one of these. */
+export const nearCondition = (parcels: string[]) => parcels.length
+  ? `${parcelKeySql()} IN (${parcels.map((key) => `'${key.replaceAll("'", "''")}'`).join(", ")})` : "FALSE";
 
 export type PageKey = { sale_key: string; insee_code: string; day: string; total?: unknown };
 
@@ -352,8 +447,7 @@ export function rowsSql(source: string, geography: string, conditions: Condition
          ON sale.date_mutation = geo.date_mutation
          AND lpad(sale.no_disposition, 6, '0') = geo.no_disposition
          AND lpad(sale.code_departement, 3, '0') = lpad(geo.department, 3, '0')
-         AND sale.insee_code || lpad(coalesce(nullif(sale.prefixe_section, ''), '0'), 3, '0')
-           || lpad(coalesce(sale.section, ''), 2, '0') || lpad(coalesce(sale.no_plan, ''), 4, '0') = geo.parcel_key`
+         AND ${parcelKeySql("sale.")} = geo.parcel_key`
     : `SELECT * FROM ${sales}`;
   // The export skips the row key: hashing and sorting every row is slow and it is not written.
   return withRowKey ? `SELECT *, ${SOURCE_ROW_KEY_SQL} AS source_row_key FROM (${joined}) ORDER BY sale_key, source_row_key`

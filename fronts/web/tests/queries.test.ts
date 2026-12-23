@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
-import { SALE_FIELD_LABELS, SORTS, groupSales, pageRowsSql, pageSql, rowsSql, type Conditions, type PageKey, type Row, type Sale, type SortColumn } from "../src/sales.ts";
+import { addressCondition } from "../src/filters.ts";
+import {
+  SALE_FIELD_LABELS, SORTS, figuresSql, groupSales, metresBetween, nearCondition, nearParcelsSql, pageRowsSql, pageSql, rowsSql, saleKind, toFigures,
+  type Conditions, type Kind, type PageKey, type Row, type Sale, type SortColumn,
+} from "../src/sales.ts";
 
 // The same engine as the page, run on a small table.
 const require = createRequire(import.meta.url);
@@ -31,7 +35,9 @@ const table = [
 ].map((row) => ({ ...base, ...row }) as Row);
 const literal = (key: string, value: unknown) => value == null ? `CAST(NULL AS ${TYPES[key] ?? "VARCHAR"})`
   : `CAST('${String(value).replaceAll("'", "''")}' AS ${TYPES[key] ?? "VARCHAR"})`;
-connection.query(`CREATE TABLE sales AS ${table.map((row) => `SELECT ${FIELDS.map((key) => `${literal(key, row[key])} AS ${key}`).join(", ")}`).join(" UNION ALL ")}`);
+const create = (name: string, rows: Row[]) => connection.query(
+  `CREATE TABLE ${name} AS ${rows.map((row) => `SELECT ${FIELDS.map((key) => `${literal(key, row[key])} AS ${key}`).join(", ")}`).join(" UNION ALL ")}`);
+create("sales", table);
 
 const run = <T>(sql: string) => connection.query(sql).toArray().map((row: { toJSON: () => T }) => row.toJSON()) as T[];
 const conditions = (part: Partial<Conditions> = {}): Conditions => ({ sale: [], row: [], totals: [], ...part });
@@ -81,4 +87,71 @@ test("pages, a page past the end, and the export of every row", () => {
   assert.equal(page({}, "date_mutation", "DESC", 3, 9).keys.length, 0);
   const all = pageSql("sales", conditions(), { column: "date_mutation", direction: "DESC" });
   assert.equal(run(rowsSql("sales", "", conditions(), all, false)).length, table.length);
+});
+
+// A small market: five flats, two houses, a shop, an exchange, and a sale of two flats.
+const sold = (price: number, surface: number, more: Row = {}): Row => ({ ...base, valeur_fonciere: price, type_local: "Appartement", surface_reelle_bati: surface, nombre_pieces_principales: 2, ...more });
+const market = [
+  sold(100000, 50), sold(150000, 50), sold(200000, 50), sold(240000, 40), sold(90000, 30), { ...base, valeur_fonciere: 90000, ...cellar },
+  sold(300000, 100, { type_local: "Maison" }), sold(450000, 90, { type_local: "Maison" }),
+  sold(120000, 60, { type_local: "Local industriel. commercial ou assimilé" }),
+  sold(10000, 50, { nature_mutation: "Echange" }),
+  sold(700000, 60, { lot_1: "1" }), sold(700000, 60, { lot_1: "2" }),
+];
+create("market", market);
+connection.query(`CREATE TABLE geo AS SELECT * FROM (VALUES ('014270000A0001', 45.94, 4.77), ('014270000A0002', 45.9427, 4.77), ('014270000A0003', 46.0, 4.77)) AS t(parcel_key, latitude, longitude)`);
+
+const quantile = (values: number[], at: number) => {
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = (sorted.length - 1) * at;
+  const low = Math.floor(index);
+  return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (index - low);
+};
+
+test("figures of a selection follow the rules of the list, per property type", () => {
+  const all = pageSql("market", conditions(), { column: "date_mutation", direction: "DESC" });
+  const rows = run<Row>(rowsSql("market", "", conditions(), all, false));
+  const keys = [...new Set(rows.map((row) => String(row.sale_key)))];
+  const listed = groupSales(rows, keys);
+  assert.equal(listed.length, 10);
+  const expected = (kept: (sale: Sale) => boolean) => {
+    const byKind = new Map<Kind, number[]>();
+    for (const sale of listed) if (sale.pricePerM2 !== null && kept(sale)) byKind.set(saleKind(sale), [...(byKind.get(saleKind(sale)) ?? []), sale.pricePerM2]);
+    return [...byKind].map(([kind, values]) => ({ kind, used: values.length, median: quantile(values, 0.5), low: quantile(values, 0.25), high: quantile(values, 0.75) }))
+      .sort((left, right) => right.used - left.used);
+  };
+  const figures = toFigures(run<Row>(figuresSql("market", conditions(), true)));
+  assert.deepEqual(figures, expected((sale) => sale.nature !== "Echange"));
+  assert.deepEqual(figures, [
+    { kind: "flat", used: 5, median: 3000, low: 3000, high: 4000 },
+    { kind: "house", used: 2, median: 4000, low: 3500, high: 4500 },
+    { kind: "premises", used: 1, median: 2000, low: 2000, high: 2000 },
+  ]);
+  // With a chosen nature, nothing is left out.
+  assert.deepEqual(toFigures(run<Row>(figuresSql("market", conditions(), false))), expected(() => true));
+  assert.equal(toFigures(run<Row>(figuresSql("market", conditions(), false)))[0].used, 6);
+  // Filters apply to the figures as they do to the list.
+  assert.deepEqual(toFigures(run<Row>(figuresSql("market", conditions({ totals: ["built <= 45"] }), true))), [{ kind: "flat", used: 2, median: 4500, low: 3750, high: 5250 }]);
+  assert.deepEqual(toFigures(run<Row>(figuresSql("market", conditions({ row: ["type_local = 'Maison'"] }), true))).map((line) => line.kind), ["house"]);
+  assert.deepEqual(toFigures(run<Row>(figuresSql("market", conditions({ sale: ["valeur_fonciere > 9000000"] }), true))), []);
+});
+
+test("an address finds its street whatever the accents and the street type", () => {
+  assert.deepEqual(prices({ row: [addressCondition("1 rue de l'Église")] }), [null]);
+  assert.equal(prices({ row: [addressCondition("église")] }).length, 7);
+  assert.deepEqual(prices({ row: [addressCondition("3 rue de l'Église")] }), []);
+  assert.deepEqual(prices({ row: [addressCondition("rue des Lilas")] }), []);
+});
+
+test("sales around a point: parcels within the distance, and the whole sale of each", () => {
+  const near = (metres: number) => run<{ parcel_key: string }>(nearParcelsSql("geo", 45.94, 4.77, metres)).map((row) => row.parcel_key).sort();
+  assert.deepEqual(near(150), ["014270000A0001"]);
+  assert.deepEqual(near(400), ["014270000A0001", "014270000A0002"]);
+  assert.deepEqual(near(1), ["014270000A0001"]);
+  assert.ok(Math.abs(metresBetween([45.94, 4.77], [45.9427, 4.77]) - 300) < 2);
+  // The second parcel belongs to the land sale, which is shown with both its parcels.
+  const { sales } = page({ row: [nearCondition(["014270000A0002"])] });
+  assert.deepEqual(sales.map((sale) => [sale.price, sale.rows.length]), [[9000, 2]]);
+  assert.deepEqual(prices({ row: [nearCondition([])] }), []);
+  assert.equal(page({ row: [nearCondition(near(150))] }).sales.length, 7);
 });

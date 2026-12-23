@@ -2,7 +2,7 @@
 export type YearNeeds = {
   years: string[]; // Published years, newest first.
   year: string; // Displayed year, or "all".
-  hasPlace: boolean;
+  hasPlace: boolean; // The trend of a place is shown: it covers every year.
   everyPlace: boolean; // The recent years were not enough to find a place.
 };
 

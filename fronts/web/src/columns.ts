@@ -1,14 +1,6 @@
 /** Columns offered in the sale list. Each published DVF field appears exactly once. */
+import { NONE, area, count, day, money } from "./format.ts";
 import { SALE_FIELD_LABELS, landUse, natureLabel, postcode, type Sale, type SortColumn } from "./sales.ts";
-
-const decimals = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 });
-const integers = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 });
-const euros = new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR", maximumFractionDigits: 0 });
-const NONE = "—";
-
-export const area = (value: number | null) => value === null ? NONE : `${decimals.format(value)} m²`;
-export const money = (value: number | null) => value === null ? NONE : euros.format(value);
-export const day = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split("-").reverse().join("/") : value || NONE;
 
 const AREAS = new Set<string>(["surface_reelle_bati", "surface_terrain", "carrez_1", "carrez_2", "carrez_3", "carrez_4", "carrez_5"]);
 
@@ -50,7 +42,7 @@ const MAIN: Column[] = [
     value: (sale) => sale.addresses.length > 1 ? `${sale.addresses[0]} (+${sale.addresses.length - 1})` : sale.addresses[0] ?? "Non renseignée" },
   { id: "type_local", label: "Bien", group: "Bien", sort: "type_local", value: (sale) => sale.label },
   { id: "nombre_pieces_principales", label: "Pièces", group: "Bien", sort: "nombre_pieces_principales", numeric: true,
-    value: (sale) => sale.rooms === null ? NONE : integers.format(sale.rooms) },
+    value: (sale) => sale.rooms === null ? NONE : count(sale.rooms) },
   { id: "surface_reelle_bati", label: "Surface bâtie", group: "Bien", sort: "surface_reelle_bati", numeric: true, value: (sale) => area(sale.surface) },
   { id: "carrez", label: "Surface Carrez", group: "Lots et Carrez", numeric: true, value: (sale) => area(sale.carrez) },
   { id: "surface_terrain", label: "Terrain", group: "Terrain", sort: "surface_terrain", numeric: true, value: (sale) => area(sale.land) },

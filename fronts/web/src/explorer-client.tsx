@@ -1,115 +1,78 @@
-import {
-  type FormEvent,
-  useRef,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
-import { day, defaultColumns, money, parseColumns, storeColumns, storedColumns } from "./columns.ts";
-import { ColumnPicker, SaleCards, SaleDetail, SaleTable } from "./sale-views.tsx";
-import {
-  NATURES, PROPERTY_TYPES, SALE_FIELD_LABELS, SORTS, currentValue, groupSales, linkedSaleSql, pageRowsSql, pageSql, rowsSql,
-  type Conditions, type PageKey, type Row, type Sale, type Sort, type SortColumn,
-} from "./sales.ts";
+/** The page: what is shown, the search behind it, and the address that describes both. */
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import duckdbModule from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
 import duckdbWorker from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
+import { defaultColumns, storeColumns, storedColumns } from "./columns.ts";
+import { departmentName, departmentOfCommune, departmentOption, sortedDepartments } from "./departments.ts";
+import { FilterBar, FilterSheet, FilterTags } from "./filters-panel.tsx";
+import { DEFAULT_RADIUS, EMPTY_FILTERS, buildConditions, filterCount, isDate, quoteSql, validateFilters, type Filters } from "./filters.ts";
+import { count, day, distance, plural } from "./format.ts";
+import { Icon } from "./icons.tsx";
+import { Indicators } from "./indicators.tsx";
+import { Method } from "./method.tsx";
+import { matchPlaces, namesAnAddress } from "./places.ts";
+import { NOT_PUBLISHED, fetchJson, positionsSince, publishedPeriod, yearLabel, type ExportData, type Kpi, type Manifest, type Place } from "./published.ts";
+import { Empty, ListSkeleton, SelectionFigures, SortSelect, ViewSwitch } from "./results.tsx";
+import { SaleMap } from "./sale-map.tsx";
+import { ColumnPicker, Pager, SaleDetail, SaleList, SaleTable } from "./sale-views.tsx";
+import {
+  SALE_FIELD_LABELS, figuresSql, groupSales, linkedSaleSql, metresBetween, nearParcelsSql, pageRowsSql, pageSql, placeName, postcode, rowsSql, toFigures,
+  type Conditions, type KindFigures, type PageKey, type Row, type Sale, type Sort,
+} from "./sales.ts";
+import { SearchBox, type Suggestion } from "./search-box.tsx";
+import { chooseTheme, deviceTheme, storedTheme, type Theme } from "./theme.ts";
+import { Boundary, ErrorNote, Note, Select, Sheet, useWide } from "./ui.tsx";
+import { readLink, writeLink, type LinkedPlace, type ResultsView, type Tab } from "./url-state.ts";
 import { namedCommunes, namedPlaces, neededYears, RECENT_YEARS } from "./year-files.ts";
 
 const BASE = import.meta.env.BASE_URL;
 const DATA = `${BASE}data`;
-
-type Kpi = {
-  commune: string;
-  insee_code: string;
-  code_postal?: string;
-  department: string;
-  year: number;
-  transaction_count: number;
-  median_price?: number | null;
-  median_price_per_m2?: number | null;
-  p25_price_per_m2?: number | null;
-  p75_price_per_m2?: number | null;
-  median_surface?: number | null;
-};
-
-type Place = {
-  label: string;
-  kind: "commune" | "section";
-  insee_code: string;
-  department: string;
-  code_postal?: string;
-  section?: string;
-  address?: string;
-  latitude?: number;
-  longitude?: number;
-};
-
-type Manifest = {
-  contract_version: string;
-  generated_at: string;
-  kpis: string;
-  search_index: string;
-  departments: Record<string, { details: string | Record<string, string>; sections?: string }>;
-  kpi_files?: Record<string, string>;
-  search_files?: Record<string, string>;
-  snapshots?: Record<string, { version: number; source_name?: string; details: Record<string, string> }>;
-  geography?: Record<string, {
-    version: number;
-    period: string;
-    details: Record<string, string>;
-    coverage: { total_rows: number; rows_with_parcel: number; rows_with_coordinates: number; coverage_rate: number };
-  }>;
-  geography_source?: { name: string; url: string; license: string };
-};
-
-type ExportData = {
-  national?: Kpi[];
-  departments?: Kpi[];
-  communes?: Kpi[];
-};
-
-type Tab = "kpis" | "details";
-type ResultsView = "split" | "list" | "map";
-type KpiSort = "commune" | "year" | "transaction_count" | "median_price" | "median_price_per_m2" | "median_surface";
-type Filters = {
-  from: string;
-  to: string;
-  minPrice: string;
-  maxPrice: string;
-  minSurface: string;
-  maxSurface: string;
-  minLand: string;
-  maxLand: string;
-  rooms: string;
-  localType: string;
-  mutation: string;
-  department: string;
-  postalCode: string;
-  address: string;
-};
-
-const EMPTY_FILTERS: Filters = {
-  from: "",
-  to: "",
-  minPrice: "",
-  maxPrice: "",
-  minSurface: "",
-  maxSurface: "",
-  minLand: "",
-  maxLand: "",
-  rooms: "",
-  localType: "",
-  mutation: "",
-  department: "",
-  postalCode: "",
-  address: "",
-};
-
-/** What the current page was built from, so that the export uses exactly the same search. */
-type Search = { source: string; geography: string; conditions: Conditions };
-
+const DVF_SOURCE = "https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres";
+const POSITIONS_SOURCE = "https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres-geolocalisees";
 const EXPORT_LIMIT = 100_000;
+const TYPING_PAUSE = 600; // Milliseconds without a key before the older lists of places are read.
+const EXAMPLES = ["Bordeaux", "69003", "66 cours de l’Argonne, Bordeaux"];
+const SEARCH_FAILED = "La recherche n’a pas abouti. Vérifiez votre connexion, puis réessayez.";
+const PLACE_NOT_READ = "Le lieu de ce lien n’a pas pu être retrouvé : certaines données ne se sont pas chargées.";
+
+/** What the current page was built from, so that the figures and the export use exactly the same search. */
+type Search = {
+  key: string; // Changes with the search, not with the page.
+  year: string; // The year and the place searched: the title and the file name of the results must not follow a choice still being read.
+  file: string;
+  department: string; // The only department read, or "all".
+  source: string;
+  geography: string;
+  conditions: Conditions;
+  narrow: boolean; // One department or less: the figures of the whole selection are computed.
+  marketOnly: boolean; // No nature was chosen: exchanges and expropriations stay out of the medians.
+  near: { radius: number; since: string } | null; // Sales found by distance; `since`: first day with positions, when it cuts the period.
+  street: boolean; // A distance was asked for a period without positions: the street was searched.
+};
+
+type Located = Place & { latitude: number; longitude: number };
+/** What a commune or a section is, whatever the year that names it. */
+const placeKey = (place: Place) => `${place.kind}:${place.insee_code}:${place.section ?? ""}`;
+
+/** The place named by a link, among the places read so far: the exact section, or the commune. */
+function listedPlace(places: Place[], wanted: LinkedPlace) {
+  const section = wanted.section ?? undefined;
+  return places.find((item) => item.insee_code === wanted.code && item.kind === wanted.kind && (wanted.kind !== "section" || item.section === section))
+    ?? (wanted.kind === "section" ? undefined : places.find((item) => item.insee_code === wanted.code && item.kind === "commune"));
+}
+
+/**
+ * An address found by the address service carries all the page needs: its commune may have no published
+ * sale, or the lists of places may not have been read. Its department comes from its code, not from the link.
+ */
+function placeOfLink(wanted: LinkedPlace, manifest: Manifest | null): Place | undefined {
+  const department = departmentOfCommune(wanted.code);
+  const usable = wanted.kind === "commune" && wanted.latitude !== null && wanted.longitude !== null && /^\d[\dAB]\d{3}$/.test(wanted.code) && Boolean(manifest?.departments[department]);
+  return usable ? { label: wanted.label ?? `Commune ${wanted.code}`, kind: "commune", insee_code: wanted.code, department } : undefined;
+}
+const hasPoint = (place: Place | null): place is Located => place?.latitude !== undefined && place.longitude !== undefined;
+/** A numbered address found by the address service: its sales can be searched by distance. */
+const isLocated = (place: Place | null): place is Located => hasPoint(place) && /^\d/.test(place.address ?? "");
 
 let databasePromise: Promise<import("@duckdb/duckdb-wasm").AsyncDuckDB> | null = null;
 
@@ -135,27 +98,6 @@ async function getDatabase() {
   return databasePromise;
 }
 
-function number(value: unknown) {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 }).format(value);
-}
-
-function publishedPeriod(manifest: Manifest | null, year: number) {
-  const snapshot = manifest?.snapshots?.[String(year)];
-  const sourceName = snapshot?.source_name ?? "";
-  const semester = sourceName.match(/(?:^|[-_])(S[12])(?:[-_.]|$)/i)?.[1]?.toUpperCase();
-  return semester ? `${year} ${semester}` : String(year);
-}
-
-function euro(value: unknown) {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return new Intl.NumberFormat("fr-FR", {
-    style: "currency",
-    currency: "EUR",
-    maximumFractionDigits: 0,
-  }).format(value);
-}
-
 /** DuckDB returns dates as milliseconds; the page and the CSV use YYYY-MM-DD. */
 function toRow(row: { toJSON: () => unknown }): Row {
   const record = row.toJSON() as Row;
@@ -163,113 +105,13 @@ function toRow(row: { toJSON: () => unknown }): Row {
   return record;
 }
 
-function quoteSql(value: string) {
-  return value.replaceAll("'", "''");
-}
-
-function sqlNumber(value: string) {
-  if (!value.trim()) return ""; // Number("") is 0, which would turn an empty filter into a limit.
-  const parsed = Number(value.replace(",", "."));
-  return Number.isFinite(parsed) && parsed >= 0 ? String(parsed) : "";
-}
-
 function csvCell(value: unknown) {
   const text = value == null ? "" : String(value);
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-function isDate(value: string) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value);
-}
-
-function validateFilters(filters: Filters) {
-  if (filters.from && !isDate(filters.from)) return "La date de début est invalide.";
-  if (filters.to && !isDate(filters.to)) return "La date de fin est invalide.";
-  if (filters.from && filters.to && filters.from > filters.to) return "La date de début doit précéder la date de fin.";
-  const ranges = [
-    ["le prix", filters.minPrice, filters.maxPrice],
-    ["la surface bâtie", filters.minSurface, filters.maxSurface],
-    ["la surface du terrain", filters.minLand, filters.maxLand],
-  ] as const;
-  for (const [label, minimum, maximum] of ranges) {
-    for (const value of [minimum, maximum]) {
-      if (value && (sqlNumber(value) === "" || !Number.isFinite(Number(value.replace(",", "."))))) {
-        return `Valeur incorrecte pour ${label} : saisissez un nombre positif.`;
-      }
-    }
-    if (minimum && maximum && Number(minimum.replace(",", ".")) > Number(maximum.replace(",", "."))) {
-      return `La valeur minimale de ${label} doit être inférieure à sa valeur maximale.`;
-    }
-  }
-  if (filters.postalCode && !/^\d{5}$/.test(filters.postalCode.trim())) return "Saisissez un code postal à cinq chiffres.";
-  return "";
-}
-
-function TransactionMap({
-  sales,
-  center,
-  onSelect,
-}: {
-  sales: Sale[];
-  center?: [number, number];
-  onSelect: (sale: Sale) => void;
-}) {
-  const host = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    let map: import("leaflet").Map | null = null;
-    let cancelled = false;
-    (async () => {
-      if (!host.current) return;
-      const { default: L } = await import("leaflet");
-      Object.assign(window, { L }); // The cluster plugin extends the global Leaflet object.
-      await import("leaflet.markercluster");
-      if (cancelled || !host.current) return;
-      map = L.map(host.current, { scrollWheelZoom: false }).setView(center ?? [46.6, 2.4], center ? 12 : 5);
-      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: "© OpenStreetMap contributors",
-      }).addTo(map);
-      const cluster = L.markerClusterGroup({ showCoverageOnHover: false, maxClusterRadius: 45 });
-      for (const sale of sales) {
-        if (sale.latitude === null || sale.longitude === null) continue;
-        // A text node: the address comes from the data and must not be read as HTML.
-        const popup = document.createElement("span");
-        popup.textContent = `${day(sale.date)} · ${money(sale.price)} · ${sale.addresses[0] ?? sale.commune}`;
-        const marker = L.circleMarker([sale.latitude, sale.longitude], {
-          radius: 6,
-          color: "#064e3b",
-          weight: 1,
-          fillColor: "#34d399",
-          fillOpacity: 0.9,
-        }).bindPopup(popup);
-        marker.on("click", () => onSelect(sale));
-        cluster.addLayer(marker);
-      }
-      map.addLayer(cluster);
-    })();
-    return () => {
-      cancelled = true;
-      map?.remove();
-    };
-  }, [center, onSelect, sales]);
-  return <div ref={host} className="h-[360px] w-full rounded-lg bg-slate-100" aria-label="Carte des transactions géolocalisées" />;
-}
-
-async function fetchJson<T>(path: string): Promise<T> {
-  const response = await fetch(path, { cache: "no-cache" });
-  if (!response.ok) throw new Error(response.status === 404 || response.status === 503
-    ? "Les données ne sont pas encore publiées."
-    : `Erreur lors du chargement (${response.status}).`);
-  if (path.endsWith(".json.gz")) {
-    if (typeof DecompressionStream === "undefined") throw new Error("La décompression gzip n’est pas disponible dans ce navigateur.");
-    const body = response.body?.pipeThrough(new DecompressionStream("gzip"));
-    if (!body) throw new Error("Le bundle de données compressé est vide.");
-    return JSON.parse(await new Response(body).text()) as T;
-  }
-  return response.json() as Promise<T>;
-}
-
 export default function ExplorerClient() {
+  const wide = useWide();
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [kpisByYear, setKpisByYear] = useState<Record<string, ExportData>>({});
   const [placesByYear, setPlacesByYear] = useState<Record<string, Place[]>>({});
@@ -278,29 +120,31 @@ export default function ExplorerClient() {
   const [loadState, setLoadState] = useState<"loading" | "ready" | "empty" | "error">("loading");
   const [loadMessage, setLoadMessage] = useState("");
   const [query, setQuery] = useState("");
+  const [searchMessage, setSearchMessage] = useState("");
   const [place, setPlace] = useState<Place | null>(null);
   const [placeRestoreMessage, setPlaceRestoreMessage] = useState("");
   const [placeRestorePending, setPlaceRestorePending] = useState(false);
   const [year, setYear] = useState("");
   const [department, setDepartment] = useState("all");
-  const [tab, setTab] = useState<Tab>("kpis");
+  // Read at once, so that a link to the sales never shows the first screen for an instant.
+  const [tab, setTab] = useState<Tab>(() => readLink(window.location.search).tab);
   const [resultsView, setResultsView] = useState<ResultsView>("split");
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<Filters>(EMPTY_FILTERS);
+  const [filterProblem, setFilterProblem] = useState("");
   const [sales, setSales] = useState<Sale[]>([]);
   const [search, setSearch] = useState<Search | null>(null);
+  const [figures, setFigures] = useState<{ key: string; rows: KindFigures[] | null } | null>(null);
   const [columns, setColumns] = useState<string[] | null>(null); // null: default columns
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchRevision, setSearchRevision] = useState(0);
   const [searchWaiting, setSearchWaiting] = useState(false);
-  const [filtersOpen, setFiltersOpen] = useState(false); // Small screens only: the sales come first.
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [methodOpen, setMethodOpen] = useState(false);
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [saleRestoreMessage, setSaleRestoreMessage] = useState("");
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
-  const [communeQuery, setCommuneQuery] = useState("");
-  const [communePage, setCommunePage] = useState(0);
-  const [communePageSize, setCommunePageSize] = useState(100);
-  const [communeSort, setCommuneSort] = useState<{ column: KpiSort; direction: "ASC" | "DESC" }>({ column: "transaction_count", direction: "DESC" });
   const [sort, setSort] = useState<Sort>({ column: "date_mutation", direction: "DESC" });
   const [resultCount, setResultCount] = useState<number | null>(null);
   const [querying, setQuerying] = useState(false);
@@ -308,8 +152,14 @@ export default function ExplorerClient() {
   const [banPlaces, setBanPlaces] = useState<Place[]>([]);
   const [urlHydrated, setUrlHydrated] = useState(false);
   const [navigationRevision, setNavigationRevision] = useState(0);
+  const [theme, setTheme] = useState<Theme>(() => storedTheme() ?? deviceTheme());
   const popNavigationRef = useRef(true); // The next address change replaces the history entry, as on arrival.
   const requestRef = useRef(0); // Only the last request may change the page.
+  const geocodeRef = useRef(0); // Only the last answer of the address service is used.
+  const restoredQueryRan = useRef(false);
+  const listScroll = useRef<number | null>(null); // Where the list was when a sale covered it.
+  const saleWasOpen = useRef(false);
+  const shown = useRef<{ link: string; sales: Sale[]; years: string[] }>({ link: "", sales: [], years: [] });
   const availableYears = useMemo(() => Object.keys(manifest?.kpi_files ?? {}).sort((a, b) => Number(b) - Number(a)), [manifest]);
   const kpis = useMemo<ExportData>(() => {
     const bundles = Object.keys(kpisByYear).sort((a, b) => Number(b) - Number(a)).map((item) => kpisByYear[item]);
@@ -321,117 +171,100 @@ export default function ExplorerClient() {
   const places = useMemo(() => {
     const byKey = new Map<string, Place>(); // The most recent name wins.
     for (const item of Object.keys(placesByYear).sort((a, b) => Number(a) - Number(b))) {
-      for (const entry of placesByYear[item]) byKey.set(`${entry.kind}:${entry.insee_code}:${entry.section ?? ""}`, entry);
+      for (const entry of placesByYear[item]) byKey.set(placeKey(entry), entry);
     }
     return Array.from(byKey.values());
   }, [placesByYear]);
   const yearLoaded = year === "all" ? availableYears.every((item) => kpisByYear[item]) : Boolean(kpisByYear[year]);
   const everyPlaceLoaded = availableYears.every((item) => placesByYear[item]);
+  const recentPlacesLoaded = Boolean(yearFilesError) || loadState === "error" || loadState === "empty"
+    || (availableYears.length > 0 && availableYears.slice(0, RECENT_YEARS).every((item) => placesByYear[item]));
   const cancelRequest = useCallback(() => { requestRef.current += 1; setQuerying(false); }, []);
+
+  /* ---------- The page address ---------- */
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-    const params = new URLSearchParams(window.location.search);
-    const nextFilters = { ...EMPTY_FILTERS };
-    for (const key of Object.keys(EMPTY_FILTERS) as Array<keyof Filters>) {
-      nextFilters[key] = currentValue(params.get(key) ?? "");
-    }
-    const requestedYear = params.get("year");
-    if (requestedYear) setYear(requestedYear);
-    setPlaceRestorePending(Boolean(params.get("place")));
-    const requestedDepartment = params.get("department");
-    if (requestedDepartment) setDepartment(requestedDepartment);
-    const requestedTab = params.get("tab");
-    if (requestedTab === "details" || requestedTab === "kpis") setTab(requestedTab);
-    setHasSearched(params.get("searched") === "1");
-    const requestedView = params.get("view");
-    if (requestedView === "list" || requestedView === "map" || requestedView === "split") setResultsView(requestedView);
-    const requestedPage = Number(params.get("page"));
-    if (Number.isInteger(requestedPage) && requestedPage >= 0) setPage(requestedPage);
-    const requestedSize = Number(params.get("size"));
-    if ([25, 50, 100].includes(requestedSize)) setPageSize(requestedSize);
-    const requestedSort = params.get("sort") as SortColumn | null;
-    if (requestedSort && SORTS.includes(requestedSort)) {
-      setSort({ column: requestedSort, direction: params.get("dir") === "ASC" ? "ASC" : "DESC" });
-    }
-    setColumns(parseColumns(params.get("cols")) ?? storedColumns());
-    setFilters(nextFilters);
-    setAppliedFilters(nextFilters);
-    setUrlHydrated(true);
+      const link = readLink(window.location.search);
+      if (link.year) setYear(link.year);
+      setPlaceRestorePending(Boolean(link.place));
+      if (link.department) setDepartment(link.department);
+      setTab(link.tab);
+      setHasSearched(link.searched);
+      if (link.view) setResultsView(link.view);
+      if (link.page !== null) setPage(link.page);
+      if (link.size) setPageSize(link.size);
+      if (link.sort) setSort(link.sort);
+      setColumns(link.columns ?? storedColumns());
+      setFilters(link.filters);
+      setAppliedFilters(link.filters);
+      setUrlHydrated(true);
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
     if (!urlHydrated || !manifest || !year) return;
-    const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(appliedFilters)) if (value) params.set(key, value);
-    params.set("year", year);
-    params.set("department", department);
-    params.set("tab", tab);
-    params.set("view", resultsView);
-    params.set("size", String(pageSize));
-    params.set("page", String(page));
-    params.set("sort", sort.column);
-    params.set("dir", sort.direction);
-    params.set("searched", hasSearched ? "1" : "0");
-    if (columns) params.set("cols", columns.join(","));
     const currentUrl = new URLSearchParams(window.location.search);
-    if (currentUrl.get("place") && !place && placeRestorePending) return;
-    const placeCode = place?.insee_code;
-    const saleKey = selectedSale
-      ? selectedSale.key
-      : currentUrl.get("sale");
-    if (placeCode && place) {
-      params.set("place", placeCode);
-      params.set("place_kind", place.kind);
-      params.set("place_label", place.label);
-      if (place.section) params.set("section", place.section);
-      if (place.address) params.set("place_address", place.address);
-      if (place.latitude !== undefined) params.set("lat", String(place.latitude));
-      if (place.longitude !== undefined) params.set("lon", String(place.longitude));
-    }
-    if (saleKey) params.set("sale", String(saleKey));
-    const search = params.toString();
-    if (window.location.search !== `?${search}`) {
-      if (popNavigationRef.current) window.history.replaceState(null, "", `${window.location.pathname}?${search}`);
-      else window.history.pushState(null, "", `${window.location.pathname}?${search}`);
+    // The place of a link that is being looked up, or could not be: the address is left as it came.
+    if (currentUrl.get("place") && !place && (placeRestorePending || placeRestoreMessage)) return;
+    const state = { filters: appliedFilters, year, department, tab, view: resultsView, page, size: pageSize, sort, searched: hasSearched, columns, place };
+    const search = writeLink({ ...state, sale: selectedSale ? selectedSale.key : currentUrl.get("sale") });
+    const next = search ? `?${search}` : "";
+    if (window.location.search !== next) {
+      if (popNavigationRef.current) window.history.replaceState(null, "", `${window.location.pathname}${next}`);
+      else window.history.pushState(null, "", `${window.location.pathname}${next}`);
     }
     popNavigationRef.current = false;
-  }, [appliedFilters, columns, department, hasSearched, page, pageSize, place, placeRestorePending, resultsView, selectedSale, sort, tab, urlHydrated, year, manifest]);
+    shown.current = { link: writeLink({ ...state, sale: null }), sales, years: availableYears };
+  }, [appliedFilters, availableYears, columns, department, hasSearched, page, pageSize, place, placeRestoreMessage, placeRestorePending, resultsView, sales, selectedSale, sort, tab, urlHydrated, year, manifest]);
 
   useEffect(() => {
     const restore = () => {
       popNavigationRef.current = true;
       cancelRequest();
       const params = new URLSearchParams(window.location.search);
-      const restoredFilters = { ...EMPTY_FILTERS };
-      for (const key of Object.keys(EMPTY_FILTERS) as Array<keyof Filters>) restoredFilters[key] = currentValue(params.get(key) ?? "");
-      setFilters(restoredFilters);
-      setAppliedFilters(restoredFilters);
-      setYear(params.get("year") ?? "all");
-      setDepartment(params.get("department") ?? "all");
-      const restoredTab = params.get("tab");
-      if (restoredTab === "details" || restoredTab === "kpis") setTab(restoredTab);
-      const restoredView = params.get("view");
-      if (restoredView === "split" || restoredView === "list" || restoredView === "map") setResultsView(restoredView);
-      const restoredPage = Number(params.get("page"));
-      setPage(Number.isInteger(restoredPage) && restoredPage >= 0 ? restoredPage : 0);
-      const restoredSize = Number(params.get("size"));
-      if ([25, 50, 100].includes(restoredSize)) setPageSize(restoredSize);
-      const restoredSort = params.get("sort") as SortColumn | null;
-      if (restoredSort && SORTS.includes(restoredSort)) setSort({ column: restoredSort, direction: params.get("dir") === "ASC" ? "ASC" : "DESC" });
-      setColumns(parseColumns(params.get("cols")) ?? storedColumns());
+      const wantedSale = params.get("sale");
+      params.delete("sale");
+      const openSale = wantedSale ? shown.current.sales.find((sale) => sale.key === wantedSale) : undefined;
+      if (params.toString() === shown.current.link && shown.current.sales.length && (!wantedSale || openSale)) {
+        // Only the open sale differs: the list stays as it is.
+        setSelectedSale(openSale ?? null);
+        setSaleRestoreMessage("");
+        // The address already says what is shown. Without this, when nothing changes on the page (a sale
+        // opened then closed), the next choice of the visitor would replace this entry instead of adding one.
+        popNavigationRef.current = false;
+        return;
+      }
+      const link = readLink(window.location.search);
+      const years = shown.current.years;
+      // The list that was shown is given up. Left here, it would be taken for the list of the address reached
+      // next, when the address of this entry cannot be shown (a place that is not found) and is never recorded.
+      shown.current = { link: "", sales: [], years };
+      setFilters(link.filters);
+      setAppliedFilters(link.filters);
+      setFilterProblem("");
+      // The first screen has no parameter: it shows the newest year, not every year.
+      setYear(link.year === "all" || (link.year && years.includes(link.year)) ? link.year : years[0] ?? "all");
+      setDepartment(link.department ?? "all");
+      setTab(link.tab);
+      if (link.view) setResultsView(link.view);
+      setPage(link.page ?? 0);
+      if (link.size) setPageSize(link.size);
+      if (link.sort) setSort(link.sort);
+      setColumns(link.columns ?? storedColumns());
       setSales([]);
       setResultCount(null);
       setPlace(null);
+      setQuery("");
       setPlaceRestoreMessage("");
-      setPlaceRestorePending(Boolean(params.get("place")));
+      setPlaceRestorePending(Boolean(link.place));
       setNavigationRevision((value) => value + 1);
       setSelectedSale(null);
       setSaleRestoreMessage("");
       setSearch(null);
-      setHasSearched(params.get("searched") === "1");
+      setDuckError("");
+      setHasSearched(link.searched);
       restoredQueryRan.current = false;
     };
     window.addEventListener("popstate", restore);
@@ -440,39 +273,44 @@ export default function ExplorerClient() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-    const params = new URLSearchParams(window.location.search);
-    const wanted = params.get("place");
-    if (!wanted) {
-      setPlaceRestorePending(false);
-      return;
-    }
-    if (place || !places.length) return;
-    const kind = params.get("place_kind") === "section" ? "section" : "commune";
-    const section = params.get("section") ?? undefined;
-    const latitude = params.get("lat");
-    const longitude = params.get("lon");
-    const found = places.find((item) => item.insee_code === wanted && item.kind === kind
-      && (kind !== "section" || item.section === section));
-    const fallback = found ?? (kind === "section" ? undefined : places.find((item) => item.insee_code === wanted && item.kind === "commune"));
-    if (fallback) {
-      setPlace({
-        ...fallback,
-        label: params.get("place_label") ?? fallback.label,
-        section: section ?? fallback.section,
-        address: params.get("place_address") ?? undefined,
-        latitude: latitude !== null && Number.isFinite(Number(latitude)) ? Number(latitude) : fallback.latitude,
-        longitude: longitude !== null && Number.isFinite(Number(longitude)) ? Number(longitude) : fallback.longitude,
-      });
-      setPlaceRestorePending(false);
-      setPlaceRestoreMessage("");
-    } else if (everyPlaceLoaded || yearFilesError) {
-      setPlaceRestorePending(false);
-      if (kind === "section") setPlaceRestoreMessage(`La section cadastrale ${section ?? "demandée"} n’est pas disponible dans l’index publié. Aucun résultat à l’échelle de la commune ne sera affiché à sa place.`);
-      else setPlaceRestoreMessage("La commune demandée n’est pas disponible dans l’index publié.");
-    }
+      const wanted = readLink(window.location.search).place;
+      if (!wanted) {
+        setPlaceRestorePending(false);
+        return;
+      }
+      if (place) return;
+      const section = wanted.section ?? undefined;
+      // The published place first: it knows its postal code. Once the recent lists are read, an address is taken from its link.
+      const fallback = listedPlace(places, wanted) ?? (recentPlacesLoaded ? placeOfLink(wanted, manifest) : undefined);
+      if (fallback) {
+        const restored = {
+          ...fallback,
+          label: wanted.label ?? fallback.label,
+          section: section ?? fallback.section,
+          address: wanted.address ?? undefined,
+          latitude: wanted.latitude ?? fallback.latitude,
+          longitude: wanted.longitude ?? fallback.longitude,
+        };
+        setPlace(restored);
+        setDepartment(restored.department); // The place decides, should a link name another department.
+        setQuery(placeName(restored.label));
+        setPlaceRestorePending(false);
+        setPlaceRestoreMessage("");
+      } else if (places.length && everyPlaceLoaded) {
+        setPlaceRestorePending(false);
+        setPlaceRestoreMessage(wanted.kind === "section"
+          ? `La section ${section ?? "demandée"} n’existe pas dans les données publiées. Les ventes de la commune entière ne sont pas affichées à sa place.`
+          : "La commune demandée n’existe pas dans les données publiées.");
+      } else if (yearFilesError) {
+        // Not "does not exist": a file is missing. The address keeps the place, so that reloading finds it.
+        setPlaceRestorePending(false);
+        setPlaceRestoreMessage(PLACE_NOT_READ);
+      }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [everyPlaceLoaded, navigationRevision, places, place, yearFilesError]);
+  }, [everyPlaceLoaded, manifest, navigationRevision, places, place, recentPlacesLoaded, yearFilesError]);
+
+  /* ---------- Published files ---------- */
 
   useEffect(() => {
     let cancelled = false;
@@ -487,9 +325,9 @@ export default function ExplorerClient() {
         setLoadState("ready");
       } catch (error) {
         if (cancelled) return;
-        const message = error instanceof Error ? error.message : "Chargement impossible.";
-        setLoadMessage(message);
-        setLoadState(message.includes("pas encore publiées") ? "empty" : "error");
+        const message = error instanceof Error ? error.message : "";
+        setLoadMessage(message === NOT_PUBLISHED ? message : "Les données n’ont pas pu être chargées. Rechargez la page pour réessayer.");
+        setLoadState(message === NOT_PUBLISHED ? "empty" : "error");
       }
     })();
     return () => { cancelled = true; };
@@ -502,53 +340,38 @@ export default function ExplorerClient() {
     if (!rows.length) return undefined;
     return { ...rows[0], year: 0, transaction_count: rows.reduce((total, row) => total + row.transaction_count, 0), median_price: null, median_price_per_m2: null, median_surface: null };
   }, [kpis.national, year, yearLoaded]);
-  const matchingCommunes = useMemo(() => {
-    const yearFiltered = year === "all" ? (kpis.communes ?? [])
-      : (kpis.communes ?? []).filter((item) => String(item.year) === year);
-    const source = place
-      ? yearFiltered.filter((item) => item.insee_code === place.insee_code)
-      : yearFiltered;
-    const term = communeQuery.trim().toLocaleLowerCase("fr");
-    return source.filter((item) => !term || item.commune.toLocaleLowerCase("fr").includes(term)
-      || item.insee_code.includes(term) || (item.code_postal ?? "").includes(term));
-  }, [communeQuery, kpis.communes, place, year]);
-  const visibleCommunes = useMemo(() => {
-    const filtered = [...matchingCommunes];
-    filtered.sort((left, right) => {
-      const a = left[communeSort.column];
-      const b = right[communeSort.column];
-      const compared = typeof a === "string" && typeof b === "string"
-        ? a.localeCompare(b, "fr")
-        : Number(a ?? 0) - Number(b ?? 0);
-      return communeSort.direction === "ASC" ? compared : -compared;
-    });
-    return filtered.slice(communePage * communePageSize, (communePage + 1) * communePageSize);
-  }, [communePage, communePageSize, communeSort, matchingCommunes]);
-  const communeCount = matchingCommunes.length;
-  const distinctCommuneCount = new Set(matchingCommunes.map((item) => item.insee_code)).size;
-  const placeHistory = useMemo(() => place && place.kind === "commune"
+  const communeRows = useMemo(() => {
+    if (place) return []; // A place shows its own years instead of the table of communes.
+    return year === "all" ? (kpis.communes ?? []) : (kpis.communes ?? []).filter((item) => String(item.year) === year);
+  }, [kpis.communes, place, year]);
+  const placeHistory = useMemo(() => place
     ? (kpis.communes ?? []).filter((item) => item.insee_code === place.insee_code).sort((left, right) => left.year - right.year)
     : [], [kpis.communes, place]);
-  const matches = useMemo(() => {
-    const term = query.trim().toLocaleLowerCase("fr");
-    if (!term) return [];
-    // The exact name first, then names starting with it: "Bordeaux" is not "Artigues-près-Bordeaux".
-    const rank = (item: Place) => {
-      const label = item.label.toLocaleLowerCase("fr");
-      return label === term ? 0 : label.startsWith(term) ? 1 : 2;
-    };
-    return places.filter((item) =>
-      item.label.toLocaleLowerCase("fr").includes(term)
-      || (item.code_postal ?? "").includes(term)
-      || (item.section ?? "").toLocaleLowerCase("fr").includes(term),
-    ).sort((left, right) => rank(left) - rank(right)).slice(0, 8);
-  }, [places, query]);
 
-  // "12 rue de la Paix" is an address: the address service answers, not the list of places.
-  const everyPlaceNeeded = (Boolean(query.trim()) && !/\d\s+\D/.test(query) && matches.length < 8) || (placeRestorePending && places.length > 0 && !place);
+  const matches = useMemo(() => matchPlaces(places, query), [places, query]);
+
+  // The name of the chosen place sits in the field: it is not a search for another one.
+  const typing = Boolean(query.trim()) && !(place && query === placeName(place.label));
+  // The place of a link is looked up in the recent lists first. The older ones (several megabytes each) are read
+  // only when it is not there, and cannot be taken from the link itself.
+  const linkedPlaceKnown = useMemo(() => {
+    if (!placeRestorePending) return true;
+    const wanted = readLink(window.location.search).place;
+    return !wanted || Boolean(listedPlace(places, wanted)) || Boolean(placeOfLink(wanted, manifest));
+    // The address of the page changes with back and forward: `navigationRevision` follows it.
+  }, [manifest, navigationRevision, placeRestorePending, places]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The older lists weigh 25 MB: they are asked for when the visitor stops on a name with few answers, not for each
+  // text typed on the way to a longer one ("avenu", "Guéret 2").
+  const [pausedQuery, setPausedQuery] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPausedQuery(query), TYPING_PAUSE);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  const everyPlaceNeeded = (typing && pausedQuery === query && !namesAnAddress(query) && matches.length < 8) || (placeRestorePending && recentPlacesLoaded && !place && !linkedPlaceKnown);
   useEffect(() => {
     if (!manifest || !year) return;
-    const needs = neededYears({ years: availableYears, year, hasPlace: Boolean(place), everyPlace: everyPlaceNeeded });
+    // The trend of a place is on the indicators tab: its other years are read when that tab is shown, not with the sales.
+    const needs = neededYears({ years: availableYears, year, hasPlace: Boolean(place) && tab === "kpis", everyPlace: everyPlaceNeeded });
     const read = async <T,>(path: string | undefined, save: (value: T) => void) => {
       if (!path || requestedFiles.current.has(path)) return;
       requestedFiles.current.add(path);
@@ -565,7 +388,9 @@ export default function ExplorerClient() {
     for (const item of needs.places) {
       void read<{ places?: Place[] }>(manifest.search_files?.[item], (value) => setPlacesByYear((current) => ({ ...current, [item]: namedPlaces(value.places) })));
     }
-  }, [availableYears, everyPlaceNeeded, manifest, place, year]);
+  }, [availableYears, everyPlaceNeeded, manifest, place, tab, year]);
+
+  /* ---------- The search for sales ---------- */
 
   const runDetailsQuery = useCallback(async (
     nextPage: number,
@@ -585,7 +410,7 @@ export default function ExplorerClient() {
     }
     restoredQueryRan.current = true;
     setHasSearched(true);
-    const scopedDepartment = place?.department ?? (nextFilters.department || department);
+    const scopedDepartment = place?.department ?? department;
     const selectedDepartments = scopedDepartment === "all"
       ? Object.keys(manifest.departments)
       : [scopedDepartment];
@@ -603,7 +428,12 @@ export default function ExplorerClient() {
       }),
     ))];
     if (!sources.length) {
-      setDuckError("Aucun fichier de détail n’est disponible pour ce département.");
+      cancelRequest();
+      setSales([]);
+      setSearch(null);
+      setResultCount(null);
+      setSelectedSale(null);
+      setDuckError("Aucune vente n’est publiée pour ce département et cette année.");
       return;
     }
     const request = ++requestRef.current;
@@ -614,62 +444,49 @@ export default function ExplorerClient() {
       const duckdb = await import("@duckdb/duckdb-wasm");
       const database = await getDatabase();
       const connection = await database.connect();
-      const fileNames = sources.map((source, index) => `dvf-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
-      await Promise.all(sources.map((source, index) => {
-        const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
-        return database.registerFileURL(fileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
-      }));
-      const geographyFileNames = geographySources.map((source, index) => `dvf-geo-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
-      await Promise.all(geographySources.map((source, index) => {
-        const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
-        return database.registerFileURL(geographyFileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
-      }));
-
-      // `sale` values are the same on every row of a sale; `row` filters must hold on one row, and
-      // the whole sale is then shown.
-      const conditions: Conditions = { sale: [], row: [], totals: [] };
-      if (place) conditions.sale.push(`insee_code = '${quoteSql(place.insee_code)}'`);
-      if (place?.kind === "section" && place.section) {
-        conditions.row.push(`concat(coalesce(nullif(prefixe_section, ''), ''), coalesce(section, '')) = '${quoteSql(place.section)}'`);
-      }
-      if (nextFilters.department || department !== "all") {
-        const selected = nextFilters.department || department;
-        if (selected !== "all") conditions.sale.push(`code_departement = '${quoteSql(selected)}'`);
-      }
-      // The source drops the leading zero of postcodes.
-      if (nextFilters.postalCode.trim()) conditions.row.push(`lpad(code_postal, 5, '0') = '${quoteSql(nextFilters.postalCode.trim())}'`);
-      if (nextFilters.address.trim()) conditions.row.push(`concat_ws(' ', no_voie, btq, type_voie, voie) ILIKE '%${quoteSql(nextFilters.address.trim())}%'`);
-      if (nextFilters.from && isDate(nextFilters.from)) conditions.sale.push(`date_mutation >= DATE '${nextFilters.from}'`);
-      if (nextFilters.to && isDate(nextFilters.to)) conditions.sale.push(`date_mutation <= DATE '${nextFilters.to}'`);
-      if (year !== "all" && /^\d{4}$/.test(year)) conditions.sale.push(`EXTRACT(YEAR FROM date_mutation) = ${Number(year)}`);
-      if (sqlNumber(nextFilters.minPrice)) conditions.sale.push(`valeur_fonciere >= ${sqlNumber(nextFilters.minPrice)}`);
-      if (sqlNumber(nextFilters.maxPrice)) conditions.sale.push(`valeur_fonciere <= ${sqlNumber(nextFilters.maxPrice)}`);
-      if (sqlNumber(nextFilters.minSurface)) conditions.totals.push(`built >= ${sqlNumber(nextFilters.minSurface)}`);
-      if (sqlNumber(nextFilters.maxSurface)) conditions.totals.push(`built <= ${sqlNumber(nextFilters.maxSurface)}`);
-      if (sqlNumber(nextFilters.minLand)) conditions.totals.push(`land >= ${sqlNumber(nextFilters.minLand)}`);
-      if (sqlNumber(nextFilters.maxLand)) conditions.totals.push(`land <= ${sqlNumber(nextFilters.maxLand)}`);
-      if (nextFilters.rooms && /^\d+$/.test(nextFilters.rooms)) {
-        conditions.row.push(nextFilters.rooms === "6"
-          ? "nombre_pieces_principales >= 6"
-          : `nombre_pieces_principales = ${Number(nextFilters.rooms)}`);
-      }
-      if (nextFilters.localType) conditions.row.push(`type_local = '${quoteSql(nextFilters.localType)}'`);
-      if (nextFilters.mutation) conditions.sale.push(`nature_mutation = '${quoteSql(nextFilters.mutation)}'`);
-
-      const readFiles = (names: string[]) => `read_parquet([${names.map((name) => `'${quoteSql(name)}'`).join(",")}], union_by_name=true)`;
-      const nextSearch: Search = {
-        source: readFiles(fileNames),
-        geography: geographyFileNames.length ? readFiles(geographyFileNames) : "",
-        conditions,
-      };
-      const load = async (keys: PageKey[]) => {
-        if (!keys.length) return [];
-        const rows = await connection.query(pageRowsSql(nextSearch.source, nextSearch.geography, conditions, keys));
-        return groupSales(rows.toArray().map(toRow), keys.map((key) => key.sale_key));
-      };
       try {
+        const fileNames = sources.map((source, index) => `dvf-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
+        await Promise.all(sources.map((source, index) => {
+          const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
+          return database.registerFileURL(fileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
+        }));
+        const geographyFileNames = geographySources.map((source, index) => `dvf-geo-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
+        await Promise.all(geographySources.map((source, index) => {
+          const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
+          return database.registerFileURL(geographyFileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
+        }));
+        const readFiles = (names: string[]) => `read_parquet([${names.map((name) => `'${quoteSql(name)}'`).join(",")}], union_by_name=true)`;
+        const source = readFiles(fileNames);
+        const geography = geographyFileNames.length ? readFiles(geographyFileNames) : "";
+
+        // Around a located address, the sales are those of the parcels within the distance.
+        const radius = isLocated(place) ? Number(nextFilters.radius) : 0;
+        let nearParcels: string[] | null = null;
+        let near: Search["near"] = null;
+        if (radius > 0 && isLocated(place) && geography) {
+          const parcels = await connection.query(nearParcelsSql(geography, place.latitude, place.longitude, radius));
+          nearParcels = parcels.toArray().map((row) => String((row.toJSON() as Row).parcel_key));
+          // Positions start in the middle of a year: before that day, a sale cannot be found by distance.
+          const [first] = (await connection.query(`SELECT CAST(min(date_mutation) AS VARCHAR) AS first FROM ${geography}`)).toArray()
+            .map((row) => String((row.toJSON() as Row).first ?? ""));
+          const firstYear = year === "all" ? availableYears.at(-1) ?? "" : year;
+          near = { radius, since: isDate(first) && first > `${firstYear}-01-31` ? first : "" };
+        }
+        const street = radius > 0 && !nearParcels;
+        const conditions = buildConditions(nextFilters, { place, department: scopedDepartment, year }, nearParcels, street);
+        if (near?.since) conditions.sale.push(`date_mutation >= DATE '${near.since}'`);
+        const nextSearch: Search = {
+          key: JSON.stringify([fileNames, conditions]), year, file: `dvf-${place?.insee_code ?? scopedDepartment}-${year}.csv`, department: scopedDepartment,
+          source, geography, conditions, narrow: selectedDepartments.length === 1, marketOnly: !nextFilters.mutation, near, street,
+        };
+
+        const load = async (keys: PageKey[]) => {
+          if (!keys.length) return [];
+          const rows = await connection.query(pageRowsSql(source, geography, conditions, keys));
+          return groupSales(rows.toArray().map(toRow), keys.map((key) => key.sale_key));
+        };
         const keys = async (wantedPage: number, size = nextPageSize) => (await connection.query(
-          pageSql(nextSearch.source, conditions, nextSort, size, wantedPage * nextPageSize))).toArray().map((row) => row.toJSON() as PageKey);
+          pageSql(source, conditions, nextSort, size, wantedPage * nextPageSize))).toArray().map((row) => row.toJSON() as PageKey);
         let shownPage = nextPage;
         let records = await keys(nextPage);
         if (!records.length && nextPage > 0) {
@@ -687,13 +504,15 @@ export default function ExplorerClient() {
           : undefined;
         if (wantedSale && !restoredSale && sources.length <= 12) {
           // Pages used to count source rows, so an older link can point to another page.
-          const linked = await connection.query(linkedSaleSql(nextSearch.source, conditions, wantedSale));
+          const linked = await connection.query(linkedSaleSql(source, conditions, wantedSale));
           const [sale] = await load(linked.toArray().map((row) => row.toJSON() as PageKey));
           restoredSale = sale;
           if (sale) nextSales.unshift(sale);
         }
         if (outdated()) return;
-        if (restoredSale && restoredSale.key !== wantedSale) popNavigationRef.current = true;
+        // A correction by the page (an older sale key, a page past the end) replaces the history entry:
+        // added to it, "back" would return to the address that gets corrected again.
+        if ((restoredSale && restoredSale.key !== wantedSale) || shownPage !== nextPage) popNavigationRef.current = true;
         setSearch(nextSearch);
         setResultCount(records.length ? Number(records[0].total) : 0);
         setSales(nextSales);
@@ -702,19 +521,28 @@ export default function ExplorerClient() {
         setSaleRestoreMessage(wantedSale && !restoredSale
           ? sources.length > 12
             ? "La vente liée n’est pas sur cette page, et la zone est trop large pour la rechercher. Choisissez son département ou sa commune."
-            : "La vente liée n’est pas disponible dans cette sélection. Modifiez les filtres ou effacez ce lien de vente."
+            : "La vente liée n’est pas dans cette sélection. Modifiez les filtres, ou oubliez ce lien."
           : "");
       } finally {
         await connection.close();
       }
     } catch (error) {
-      if (!outdated()) setDuckError(error instanceof Error ? error.message : "La requête locale a échoué.");
+      if (!outdated()) {
+        console.error(error); // The message of the engine is for whoever looks into it, not for the visitor.
+        // Results of the search before must not stay under the year or the filters just chosen.
+        setSales([]);
+        setSearch(null);
+        setResultCount(null);
+        setSelectedSale(null);
+        setDuckError(SEARCH_FAILED);
+      }
     } finally {
       if (!outdated()) setQuerying(false);
     }
-  }, [department, manifest, pageSize, place, sort, year]);
+  }, [availableYears, cancelRequest, department, manifest, pageSize, place, sort, year]);
 
-  const restoredQueryRan = useRef(false);
+  // Runs the search described by the page address: on arrival, after back or forward, and when a choice
+  // (a place, a year) must first reach the state.
   useEffect(() => {
     if (!hasSearched || !urlHydrated || !manifest || restoredQueryRan.current) return;
     const requestedPlace = new URLSearchParams(window.location.search).get("place");
@@ -724,19 +552,43 @@ export default function ExplorerClient() {
       void runDetailsQuery(page, appliedFilters, sort, pageSize, true);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [appliedFilters, hasSearched, manifest, page, pageSize, place, runDetailsQuery, sort, urlHydrated]);
+  }, [appliedFilters, hasSearched, manifest, page, pageSize, place, runDetailsQuery, searchRevision, sort, urlHydrated]);
+  const requestSearch = () => { restoredQueryRan.current = false; setHasSearched(true); setSearchRevision((value) => value + 1); };
 
-  const recentPlacesLoaded = Boolean(yearFilesError) || loadState === "error" || loadState === "empty"
-    || (availableYears.length > 0 && availableYears.slice(0, RECENT_YEARS).every((item) => placesByYear[item]));
+  // Figures describe the whole selection, not the page: they are computed once per search, after the page shows.
+  const figuresKey = search?.narrow ? search.key : "";
+  useEffect(() => {
+    if (!search || !figuresKey) return;
+    let cancelled = false;
+    const { key, source, conditions, marketOnly } = search;
+    (async () => {
+      try {
+        const database = await getDatabase();
+        const connection = await database.connect();
+        try {
+          const rows = await connection.query(figuresSql(source, conditions, marketOnly));
+          if (!cancelled) setFigures({ key, rows: toFigures(rows.toArray().map((row) => row.toJSON() as Row)) });
+        } finally { await connection.close(); }
+      } catch (error) {
+        console.error(error);
+        if (!cancelled) setFigures({ key, rows: null });
+      }
+    })();
+    return () => { cancelled = true; };
+    // `search` changes with every page; its key does not.
+  }, [figuresKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ---------- Places ---------- */
+
   useEffect(() => {
     if (!searchWaiting || !recentPlacesLoaded) return;
     const timer = window.setTimeout(() => { setSearchWaiting(false); void searchAddress(); }, 0);
     return () => window.clearTimeout(timer);
   });
 
-  async function searchAddress(event?: FormEvent) {
-    event?.preventDefault();
-    if (!query.trim()) return;
+  async function searchAddress() {
+    const text = query.trim();
+    if (!text) return;
     if (!recentPlacesLoaded) {
       setSearchWaiting(true); // Sent before the list of communes arrived: answer as soon as it is there.
       return;
@@ -745,16 +597,19 @@ export default function ExplorerClient() {
       choosePlace(matches[0]);
       return;
     }
+    const request = ++geocodeRef.current;
+    setSearchMessage("");
     try {
       const url = new URL("https://data.geopf.fr/geocodage/search");
-      url.searchParams.set("q", query.trim());
+      url.searchParams.set("q", text);
       url.searchParams.set("limit", "5");
       const response = await fetch(url);
-      if (!response.ok) throw new Error("La recherche d’adresse est indisponible.");
+      if (!response.ok) throw new Error(`Address service: ${response.status}`);
       const result = await response.json() as {
         features?: Array<{ properties?: Record<string, unknown>; geometry?: { coordinates?: number[] } }>;
       };
-      const found = (result.features ?? []).map((feature): Place => {
+      if (request !== geocodeRef.current) return; // The visitor typed or chose something else meanwhile.
+      const located = (result.features ?? []).map((feature): Place => {
         const properties = feature.properties ?? {};
         const cityCode = String(properties.citycode ?? "");
         const address = [properties.housenumber, properties.street]
@@ -764,55 +619,73 @@ export default function ExplorerClient() {
         return {
           label: String(properties.label ?? "Adresse"),
           kind: "commune",
-          insee_code: String(properties.citycode ?? ""),
-          department: cityCode.startsWith("97") ? cityCode.slice(0, 3) : cityCode.slice(0, 2),
+          insee_code: cityCode,
+          department: departmentOfCommune(cityCode),
           code_postal: String(properties.postcode ?? ""),
           address: address || undefined,
+          municipality: properties.type === "municipality" || undefined,
           longitude: feature.geometry?.coordinates?.[0],
           latitude: feature.geometry?.coordinates?.[1],
         };
       }).filter((item) => item.insee_code && item.department);
+      const found = located.filter((item) => manifest?.departments[item.department]);
       setBanPlaces(found);
       if (found.length === 1) choosePlace(found[0]);
+      else if (!found.length) setSearchMessage(located.length
+        ? "Ce lieu se trouve dans un département absent des données : le Bas-Rhin, le Haut-Rhin, la Moselle et Mayotte ne figurent pas dans DVF."
+        : `Aucun lieu trouvé pour « ${text} ». Vérifiez l’orthographe, ou cherchez la commune ou le code postal.`);
     } catch (error) {
-      setDuckError(error instanceof Error ? error.message : "La recherche d’adresse a échoué.");
+      if (request !== geocodeRef.current) return;
+      console.error(error);
+      setSearchMessage("La recherche d’adresse ne répond pas pour le moment. Vous pouvez chercher une commune ou un code postal.");
     }
   }
 
-  function choosePlace(next: Place) {
+  /** A commune, a section or an address: its sales open and the search runs. `open`: "kpis" shows its indicators instead. */
+  function choosePlace(next: Place, open: "details" | "kpis" = "details") {
     cancelRequest();
+    geocodeRef.current += 1;
     const url = new URL(window.location.href);
     url.searchParams.delete("sale");
     window.history.replaceState(null, "", url);
     setPlace(next);
     setPlaceRestoreMessage("");
     setPlaceRestorePending(false);
-    setQuery(next.label);
-    setTab("kpis");
+    setQuery(placeName(next.label));
+    setSearchMessage("");
+    setTab(open);
     setSales([]);
     setSearch(null);
-    setHasSearched(false);
     setSelectedSale(null);
     setSaleRestoreMessage("");
-    restoredQueryRan.current = false;
     setBanPlaces([]);
     setPage(0);
     setDepartment(next.department);
     setResultCount(null);
-    setFilters((current) => ({ ...current, department: "", address: next.address ?? "" }));
-    setAppliedFilters((current) => ({ ...current, department: "", address: next.address ?? "" }));
+    setDuckError("");
+    setFilterProblem("");
+    const scoped = (current: Filters) => ({ ...current, address: next.address ?? "", radius: isLocated(next) ? DEFAULT_RADIUS : "" });
+    setFilters(scoped);
+    setAppliedFilters(scoped);
+    if (open === "details") requestSearch(); // Runs once the place has reached the state.
+    else { setHasSearched(false); restoredQueryRan.current = false; }
   }
 
   function clearPlace() {
     cancelRequest();
+    geocodeRef.current += 1;
     const selectedAddress = place?.address;
+    // The place stays in the history entry being left, so that "back" finds it again. The address of the
+    // page is written again, without the place, before the place is looked up in it (see the effects above).
     const url = new URL(window.location.href);
-    for (const key of ["place", "place_kind", "place_label", "place_address", "section", "lat", "lon", "sale"]) url.searchParams.delete(key);
+    url.searchParams.delete("sale");
     window.history.replaceState(null, "", url);
     setPlace(null);
     setPlaceRestoreMessage("");
     setPlaceRestorePending(false);
     setQuery("");
+    setSearchMessage("");
+    setBanPlaces([]);
     setDepartment("all");
     setSales([]);
     setSearch(null);
@@ -822,20 +695,109 @@ export default function ExplorerClient() {
     restoredQueryRan.current = false;
     setPage(0);
     setResultCount(null);
-    if (selectedAddress) {
-      setFilters((current) => current.address === selectedAddress ? { ...current, address: "" } : current);
-      setAppliedFilters((current) => current.address === selectedAddress ? { ...current, address: "" } : current);
-    }
+    setDuckError("");
+    const unscoped = (current: Filters) => ({ ...current, radius: "", address: selectedAddress && current.address === selectedAddress ? "" : current.address });
+    setFilters(unscoped);
+    setAppliedFilters(unscoped);
   }
+
+  /** The first screen: no place, no filter, the newest year. */
+  function goHome() {
+    clearPlace();
+    setFilters(EMPTY_FILTERS);
+    setAppliedFilters(EMPTY_FILTERS);
+    setFilterProblem("");
+    if (availableYears[0]) setYear(availableYears[0]);
+    setTab("home");
+  }
+
+  function browseDepartment(code: string) {
+    if (!code) return;
+    clearPlace();
+    setDepartment(code);
+    setFilters(EMPTY_FILTERS);
+    setAppliedFilters(EMPTY_FILTERS);
+    setTab("details");
+    requestSearch();
+  }
+
+  // One department or less: light enough to search without being asked.
+  const narrowScope = Boolean(place) || department !== "all";
+
+  function openTab(next: "details" | "kpis") {
+    setTab(next);
+    if (next === "details" && !hasSearched && narrowScope && !placeRestoreMessage) requestSearch();
+  }
+
+  function chooseYear(next: string) {
+    cancelRequest();
+    forgetSaleLink();
+    setSelectedSale(null);
+    setYear(next);
+    setPage(0);
+    setDuckError("");
+    if (hasSearched && narrowScope) { requestSearch(); return; } // The same search, for the other year.
+    setSales([]);
+    setSearch(null);
+    setHasSearched(false);
+    setResultCount(null);
+  }
+
+  /** The commune of a row of figures. Built from the row when the list of places does not hold it: a year not read yet, or a commune published without its name. */
+  const communeOf = (row: Kpi): Place => places.find((item) => item.kind === "commune" && item.insee_code === row.insee_code)
+    ?? { label: row.commune, kind: "commune", insee_code: row.insee_code, department: row.department, code_postal: row.code_postal };
+
+  /* ---------- Filters ---------- */
+
+  function setFilter<K extends keyof Filters>(key: K, value: Filters[K]) {
+    setFilters((current) => {
+      const next = { ...current, [key]: value };
+      // A distance is measured from the address chosen in the search bar: another text typed meanwhile is given up,
+      // so that the field never names an address the search does not use.
+      if (key === "radius" && value && place) next.address = place.address ?? "";
+      return next;
+    });
+  }
+
+  function applyFilters(next = filters) {
+    const problem = validateFilters(next);
+    setFilterProblem(problem);
+    if (problem) return;
+    setFiltersOpen(false);
+    setFilters(next);
+    setAppliedFilters(next);
+    setPage(0);
+    setTab("details");
+    setPlaceRestoreMessage(""); // The visitor searches what is shown: the place of the link is given up.
+    if (place?.address && !next.radius && next.address !== place.address) {
+      // The text is no longer the address chosen in the search bar: the place is its commune, searched for that text.
+      // A commune absent from the lists read so far is named from the address: the address service writes it after the postal code.
+      const commune = places.find((item) => item.kind === "commune" && item.insee_code === place.insee_code)
+        ?? { ...place, label: /^.*\b\d{5}\s+(\S.*)$/.exec(place.label)?.[1].trim() || `Commune ${place.insee_code}`, address: undefined, latitude: undefined, longitude: undefined };
+      setPlace(commune);
+      setQuery(placeName(commune.label));
+    }
+    void runDetailsQuery(0, next);
+  }
+
+  // What the place itself asks for stays when the filters are emptied.
+  const placeFilters = (): Filters => ({ ...EMPTY_FILTERS, address: place?.address ?? "", radius: isLocated(place) ? DEFAULT_RADIUS : "" });
+
+  /** Without its address, the place is its commune: `applyFilters` sees to it. */
+  function removeFilters(keys: Array<keyof Filters>) {
+    applyFilters({ ...appliedFilters, ...Object.fromEntries(keys.map((key) => [key, ""])) });
+  }
+
+  /* ---------- Download ---------- */
 
   async function exportCsv() {
     if (!sales.length) return;
     if (!search) return;
     if ((resultCount ?? 0) > EXPORT_LIMIT) {
-      setDuckError(`L’export est limité à ${number(EXPORT_LIMIT)} ventes. Choisissez un département ou ajoutez des filtres.`);
+      setDuckError(`Le téléchargement est limité à ${count(EXPORT_LIMIT)} ventes. Choisissez un département ou ajoutez des filtres.`);
       return;
     }
-    const fileName = `dvf-${place?.insee_code ?? department}-${year}.csv`;
+    const fileName = search.file;
     const request = ++requestRef.current;
     setQuerying(true);
     setDuckError("");
@@ -861,13 +823,19 @@ export default function ExplorerClient() {
         URL.revokeObjectURL(url);
       } finally { await connection.close(); }
     } catch (error) {
-      if (request === requestRef.current) setDuckError(error instanceof Error ? `Export impossible : ${error.message}` : "Export CSV impossible.");
+      if (request === requestRef.current) {
+        console.error(error);
+        setDuckError("Le fichier n’a pas pu être préparé. Réessayez, ou réduisez la sélection.");
+      }
     } finally { if (request === requestRef.current) setQuerying(false); }
   }
 
-  function setFilter<K extends keyof Filters>(key: K, value: Filters[K]) {
-    setFilters((current) => ({ ...current, [key]: value }));
-  }
+  /* ---------- One sale ---------- */
+
+  // "list" is the table: the name comes from the page address and must not change.
+  const view = !wide ? (resultsView === "map" ? "map" : "rows") : resultsView === "list" ? "table" : resultsView;
+  const covering = view === "split" && Boolean(selectedSale); // The sale takes the place of the list; the map stays.
+  const beside = wide && view === "map" && Boolean(selectedSale); // The sale opens in a column beside the map.
 
   const forgetSaleLink = () => {
     const url = new URL(window.location.href);
@@ -876,243 +844,394 @@ export default function ExplorerClient() {
     setSaleRestoreMessage("");
   };
   const selectSale = useCallback((sale: Sale) => { setSelectedSale(sale); setSaleRestoreMessage(""); }, []);
-  // The buttons of the detail move with it: keep the keyboard focus on the sale.
-  const focusSale = (sale: Sale) => window.requestAnimationFrame(() => [...document.querySelectorAll<HTMLElement>(`[data-toggle="${sale.key}"]`)]
-    .find((element) => element.offsetParent)?.focus());
-  const moveTo = (sale: Sale) => { selectSale(sale); focusSale(sale); };
-  const closeSale = () => { if (selectedSale) focusSale(selectedSale); forgetSaleLink(); setSelectedSale(null); };
-  const toggleSale = (sale: Sale) => { if (sale.key === selectedSale?.key) closeSale(); else selectSale(sale); };
+  const openSale = (sale: Sale) => {
+    if (!selectedSale) listScroll.current = window.scrollY;
+    selectSale(sale);
+  };
+  // Previous and next: one history entry for the visit of the page, not one per sale.
+  const moveTo = (sale: Sale) => { popNavigationRef.current = true; selectSale(sale); };
+  const closeSale = () => {
+    const sale = selectedSale;
+    if (!sale) return;
+    forgetSaleLink();
+    setSelectedSale(null);
+    const top = view === "split" ? listScroll.current : null;
+    listScroll.current = null;
+    // The list is back in the page: put it where it was, and the keyboard focus on the sale that was open
+    // (its row, or its pin when only the map is shown).
+    window.requestAnimationFrame(() => {
+      if (top !== null) window.scrollTo({ top });
+      const row = [...document.querySelectorAll<HTMLElement>(`[data-toggle="${CSS.escape(sale.key)}"]`)].find((element) => element.offsetParent);
+      const pin = document.querySelector(`.pin[data-sale="${CSS.escape(sale.key)}"]`)?.closest<HTMLElement>(".leaflet-marker-icon");
+      // Neither a row nor a pin (the map alone, for sales without a position): the title of the results.
+      (row ?? pin ?? document.querySelector<HTMLElement>("[data-results-title]"))?.focus({ preventScroll: top !== null });
+    });
+  };
+  const toggleSale = (sale: Sale) => { if (sale.key === selectedSale?.key) closeSale(); else openSale(sale); };
   const selectedSaleIndex = selectedSale ? sales.indexOf(selectedSale) : -1;
-  const emptyMessage = querying ? "Recherche en cours…" : search ? "Aucune vente ne correspond aux filtres." : "Lancez une recherche pour afficher les ventes.";
+
+  const selectedKey = selectedSale?.key ?? null;
+  useEffect(() => {
+    const wasOpen = saleWasOpen.current;
+    saleWasOpen.current = Boolean(selectedKey);
+    if (!selectedKey || !(covering || beside) || wasOpen) return;
+    const panel = document.querySelector<HTMLElement>("[data-sale-detail]");
+    if (!panel) return;
+    // The list was scrolled: bring the sale to the top, under the bar that stays there.
+    const bar = document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
+    if (covering && panel.getBoundingClientRect().top < bar) panel.scrollIntoView({ block: "start" });
+    panel.querySelector<HTMLElement>("[data-sale-title]")?.focus({ preventScroll: true });
+  }, [beside, covering, selectedKey]);
+
+  const distanceOf = useCallback((sale: Sale) => isLocated(place) && sale.latitude !== null && sale.longitude !== null
+    ? metresBetween([place.latitude, place.longitude], [sale.latitude, sale.longitude]) : null, [place]);
+  const copySaleLink = async () => {
+    if (!selectedSale) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("sale", selectedSale.key);
+    await navigator.clipboard.writeText(url.toString());
+  };
+  const saleDetail = (placement: "row" | "column" | "sheet") => selectedSale && <SaleDetail sale={selectedSale} far={distanceOf(selectedSale)}
+    onClose={placement === "sheet" ? undefined : closeSale} back={placement === "column" && view === "split"} onCopy={copySaleLink}
+    onPrevious={selectedSaleIndex > 0 ? () => moveTo(sales[selectedSaleIndex - 1]) : undefined}
+    onNext={selectedSaleIndex >= 0 && selectedSaleIndex < sales.length - 1 ? () => moveTo(sales[selectedSaleIndex + 1]) : undefined}
+    onMethod={() => setMethodOpen(true)} />;
+
+  /* ---------- What is shown ---------- */
+
   const shownColumns = columns ?? defaultColumns(appliedFilters);
   const chooseColumns = (next: string[] | null) => { popNavigationRef.current = true; setColumns(next); storeColumns(next); };
-  const saleDetail = selectedSale && <SaleDetail sale={selectedSale} onClose={closeSale}
-    onCopy={() => { const url = new URL(window.location.href); url.searchParams.set("sale", selectedSale.key); void navigator.clipboard?.writeText(url.toString()); }}
-    onPrevious={selectedSaleIndex > 0 ? () => moveTo(sales[selectedSaleIndex - 1]) : undefined}
-    onNext={selectedSaleIndex >= 0 && selectedSaleIndex < sales.length - 1 ? () => moveTo(sales[selectedSaleIndex + 1]) : undefined} />;
-  const mapCenter = useMemo((): [number, number] | undefined => place?.latitude !== undefined && place.longitude !== undefined
-    ? [place.latitude, place.longitude]
-    : undefined, [place]);
+  const mapCentre = useMemo((): [number, number] | undefined => hasPoint(place) ? [place.latitude, place.longitude] : undefined, [place]);
+  const nearRadius = search?.near?.radius;
+  const mapNear = useMemo(() => mapCentre && nearRadius ? { centre: mapCentre, radius: nearRadius } : undefined, [mapCentre, nearRadius]);
+  // The search whose sales were placed on the map at least once: an older page of it keeps the map, and the view chosen on it.
+  const located = useMemo(() => sales.filter((sale) => sale.latitude !== null && sale.longitude !== null).length, [sales]);
+  const [mappedSearch, setMappedSearch] = useState<string | null>(null);
+  if (search && located > 0 && mappedSearch !== search.key) setMappedSearch(search.key);
+  // Nothing to draw: no sale of the page has a position and no address was searched. A map of the whole
+  // country would say nothing about these sales (every year before the positions start is in this case).
+  const noMap = sales.length > 0 && located === 0 && !mapCentre && mappedSearch !== search?.key;
+  // Known before the search answers: a year published without any position. The map is then not shown first and withdrawn after.
+  const unplacedYear = year !== "all" && Boolean(manifest) && !manifest?.geography?.[year];
   const geographyCoverage = useMemo(() => {
     const entries = year === "all"
       ? Object.values(manifest?.geography ?? {})
       : manifest?.geography?.[year] ? [manifest.geography[year]] : [];
     const total = entries.reduce((sum, entry) => sum + entry.coverage.total_rows, 0);
     const matched = entries.reduce((sum, entry) => sum + entry.coverage.rows_with_coordinates, 0);
-    return total ? { total, matched, rate: matched / total } : null;
+    return total ? { total, matched, rate: matched / total, period: year === "all" ? "les années qui ont des positions" : year } : null;
   }, [manifest, year]);
 
-  const placeLabel = place?.label ?? "Toute la France";
+  const ready = loadState === "ready";
+  const since = positionsSince(manifest);
+  const published = manifest?.generated_at ? new Date(manifest.generated_at).toLocaleDateString("fr-FR") : "";
+  const coveredYears = availableYears.length ? `${availableYears.at(-1)} à ${yearLabel(manifest, availableYears[0])}` : "";
+  const departments = useMemo(() => sortedDepartments(Object.keys(manifest?.departments ?? {})), [manifest]);
+  const placeTitle = place ? placeName(place.label) : department !== "all" ? departmentName(department) : "Toute la France";
+  const placeDetail = place ? [
+    place.kind === "section" ? "Section cadastrale" : !place.address && place.code_postal ? `Code postal ${postcode(place.code_postal)}` : "",
+    departmentName(place.department),
+  ].filter(Boolean).join(", ") : "";
+  const pending = JSON.stringify(filters) !== JSON.stringify(appliedFilters);
+  const tagCount = filterCount(appliedFilters);
+
+  // The search field of the first screen disappears with it: without this, the keyboard focus would be lost.
+  const title = useRef<HTMLHeadingElement>(null);
+  const tabBefore = useRef(tab);
+  useEffect(() => {
+    const before = tabBefore.current;
+    tabBefore.current = tab;
+    // On a wide first screen, the search field takes the focus itself.
+    if ((before === "home") !== (tab === "home") && !(tab === "home" && wide)) title.current?.focus({ preventScroll: true });
+  }, [tab, wide]);
+
+  useEffect(() => {
+    document.title = tab === "home" ? "DVF Explorer, les ventes immobilières en France"
+      : `${placeTitle}, ${tab === "kpis" ? "indicateurs" : "ventes"}${year && year !== "all" ? ` ${year}` : ""} | DVF Explorer`;
+  }, [placeTitle, tab, year]);
+
+  useEffect(() => {
+    const device = window.matchMedia("(prefers-color-scheme: dark)");
+    const follow = () => { if (!storedTheme()) setTheme(deviceTheme()); };
+    device.addEventListener("change", follow);
+    return () => device.removeEventListener("change", follow);
+  }, []);
+  const switchTheme = () => { const next = theme === "dark" ? "light" : "dark"; chooseTheme(next); setTheme(next); };
+
+  const suggestions = useMemo((): Suggestion[] => {
+    // The answers of one request to the address service: their rank does not change while they are shown.
+    if (banPlaces.length > 1) return banPlaces.map((item, index) => ({ key: `address:${index}`, label: item.label, detail: item.municipality ? "commune" : "adresse" }));
+    if (place && query === placeName(place.label)) return [];
+    // Sections of two communes of the same name read the same: the postal code tells them apart.
+    return matches.map((item) => ({ key: placeKey(item), label: placeName(item.label),
+      detail: item.kind === "section" ? ["section cadastrale", postcode(item.code_postal) || departmentName(item.department)].join(", ") : postcode(item.code_postal) || item.insee_code }));
+  }, [banPlaces, matches, place, query]);
+  const chooseSuggestion = (key: string) => {
+    const next = key.startsWith("address:") ? banPlaces[Number(key.slice("address:".length))] : matches.find((item) => placeKey(item) === key);
+    if (next) choosePlace(next);
+  };
+  const typeQuery = (value: string) => { setQuery(value); setBanPlaces([]); setSearchWaiting(false); setSearchMessage(""); geocodeRef.current += 1; };
+  const tryExample = (example: string) => { typeQuery(example); setSearchWaiting(true); };
+  const searchBox = (large: boolean) => <SearchBox value={query} onChange={typeQuery} onSubmit={() => void searchAddress()} suggestions={suggestions} onChoose={chooseSuggestion}
+    waiting={searchWaiting} onClear={!large && place ? goHome : undefined} large={large} autoFocus={large && wide} />;
+
+  const home = (event: MouseEvent) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return; // A new tab or window: the link does it.
+    event.preventDefault();
+    goHome();
+  };
+  const tabKeys = (event: KeyboardEvent) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const next = tab === "details" ? "kpis" : "details";
+    openTab(next);
+    document.getElementById(`tab-${next}`)?.focus();
+  };
+
+  const loadNotice = !ready && (loadState === "loading"
+    ? <p role="status" className="mt-4 text-ink-2">Lecture des données publiées…</p>
+    : <ErrorNote className="mt-4"><p>{loadMessage || NOT_PUBLISHED}</p><button type="button" className="link mt-1" onClick={() => window.location.reload()}>Recharger la page</button></ErrorNote>);
+
+  const shownYear = search?.year ?? year; // While another year is being read, the list is still the one of the year before.
+  const heading = resultCount === null ? (duckError ? "Les ventes ne sont pas affichées" : "Recherche des ventes…")
+    : `${plural(resultCount, "vente")}${search?.near ? ` à moins de ${distance(search.near.radius)}` : search?.street ? " dans la rue" : ""}${shownYear !== "all" ? ` en ${shownYear}` : ""}`;
+  // A link whose place could not be found, or data that could not be read: nothing is being searched.
+  const stopped = Boolean(placeRestoreMessage) || loadState === "error" || loadState === "empty";
+  const firstLoad = querying && !sales.length;
+  const saleRows = <div aria-busy={querying} className={querying ? "opacity-60" : undefined}>
+    <SaleList sales={sales} columns={shownColumns} selected={selectedKey} onToggle={toggleSale} distanceOf={distanceOf} />
+  </div>;
+  const pager = resultCount !== null && resultCount > 0 && <Pager page={page} pageSize={pageSize} total={resultCount} querying={querying}
+    onPage={(next) => void runDetailsQuery(next, appliedFilters)}
+    onPageSize={(size) => { setPageSize(size); setPage(0); void runDetailsQuery(0, appliedFilters, sort, size); }} />;
+  const map = (className: string) => (
+    <Boundary fallback={(retry) => (
+      <div className={`map-frame grid place-items-center p-6 text-center ${className}`}>
+        <div><p className="text-ink-2">La carte n’a pas pu s’afficher. Les ventes restent dans la liste.</p><button type="button" className="link mt-2" onClick={retry}>Réessayer</button></div>
+      </div>
+    )}>
+      <SaleMap className={className} sales={sales} selected={selectedKey} onSelect={openSale} viewKey={search?.key ?? ""}
+        centre={mapCentre} near={mapNear} wheel={wide} since={since} />
+    </Boundary>
+  );
+  const noMapNotice = (
+    <div data-map-count="0">
+      <Empty title="Pas de carte pour ces ventes" actions={view === "map" ? <button type="button" className="btn" onClick={() => {
+        setResultsView("split");
+        // The button leaves with this message: the focus goes to the title of the results, above the list.
+        window.requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-results-title]")?.focus({ preventScroll: true }));
+      }}>Afficher la liste</button> : undefined}>
+        <p>Aucune vente de cette page n’a de position publiée.{since ? ` Les positions ne sont disponibles que depuis ${since}.` : ""}</p>
+      </Empty>
+    </div>
+  );
+  const nothing = duckError ? null : !search ? null : (
+    <Empty title="Aucune vente ne correspond" actions={<>
+      {tagCount > 0 && <button type="button" className="btn" onClick={() => applyFilters(placeFilters())}>Retirer les filtres</button>}
+      {year !== "all" && <button type="button" className="btn" onClick={() => chooseYear("all")}>Chercher sur toutes les années</button>}
+    </>}>
+      <p>{search.near ? "Aucune parcelle vendue à cette distance pour cette période. Essayez une distance plus grande ou une autre année."
+        : tagCount > 0 ? "Retirez un filtre ou choisissez une autre année." : "Aucune vente n’est publiée ici pour cette période."}</p>
+    </Empty>
+  );
 
   return (
-    <main className="min-h-screen bg-[#f4f6f5] text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-[1480px] flex-wrap items-center gap-5 px-5 py-4 lg:px-10">
-          <a className="flex items-center gap-3 font-semibold tracking-tight" href={BASE}>
-            <span className="grid h-10 w-10 place-items-center rounded-xl bg-emerald-950 text-sm font-bold text-emerald-50">DVF</span>
-            <span className="text-lg">Explorer <span className="font-normal text-slate-400">/ France</span></span>
-          </a>
-          <form className="relative ml-auto flex min-w-[min(100%,520px)] flex-1 gap-2" onSubmit={searchAddress}>
-            <label className="sr-only" htmlFor="place-search">Commune, code postal, section ou adresse</label>
-            <input
-              id="place-search"
-              className="h-11 min-w-0 flex-1 rounded-lg border border-slate-300 bg-slate-50 px-4 text-sm outline-none transition focus:border-emerald-700 focus:bg-white focus:ring-2 focus:ring-emerald-700/15"
-              placeholder="Commune, code postal, section ou adresse"
-              value={query}
-              onChange={(event) => { setQuery(event.target.value); setBanPlaces([]); setSearchWaiting(false); }}
-            />
-            <button className="rounded-lg bg-emerald-950 px-5 text-sm font-semibold text-white hover:bg-emerald-800" type="submit">{searchWaiting ? "Recherche…" : "Rechercher"}</button>
-            {place && <button type="button" onClick={clearPlace} className="rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700">Effacer</button>}
-            {matches.length > 0 && query !== place?.label && (
-              <div className="absolute left-0 right-24 top-12 z-20 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
-                {matches.map((item) => (
-                  <button key={`${item.kind}-${item.insee_code}-${item.section ?? ""}`} type="button"
-                    className="flex w-full items-center justify-between px-4 py-3 text-left text-sm hover:bg-emerald-50"
-                    onClick={() => choosePlace(item)}>
-                    <span>{item.label}{item.section ? ` · section ${item.section}` : ""}</span>
-                    <span className="ml-4 text-xs text-slate-500">{item.code_postal ?? item.insee_code}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {banPlaces.length > 1 && (
-              <div className="absolute left-0 right-24 top-12 z-20 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
-                {banPlaces.map((item) => (
-                  <button key={`${item.insee_code}-${item.label}`} type="button"
-                    className="block w-full px-4 py-3 text-left text-sm hover:bg-emerald-50"
-                    onClick={() => choosePlace(item)}>{item.label}</button>
-                ))}
-              </div>
-            )}
-          </form>
+    <div className="flex min-h-dvh flex-col">
+      <header className="no-print border-b border-line bg-bg lg:sticky lg:top-0 lg:z-40">
+        <div className="mx-auto flex max-w-[96rem] flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2 lg:h-14 lg:flex-nowrap lg:px-8 lg:py-0">
+          <a href={BASE} onClick={home} className="text-md font-semibold tracking-tight">DVF Explorer</a>
+          {tab !== "home" && <div className="order-last flex w-full lg:order-none lg:w-auto lg:max-w-2xl lg:flex-1">{searchBox(false)}</div>}
+          <div className="ml-auto flex items-center gap-1">
+            <button type="button" className="btn btn-quiet" onClick={() => setMethodOpen(true)}>Méthode et limites</button>
+            <button type="button" className="btn btn-quiet btn-icon" onClick={switchTheme} aria-label={theme === "dark" ? "Passer au thème clair" : "Passer au thème sombre"}>
+              <Icon name={theme === "dark" ? "sun" : "moon"} />
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1480px] px-5 pb-14 pt-8 lg:px-10">
-        <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <p className="mb-2 text-xs font-bold uppercase tracking-[0.16em] text-emerald-800">Transactions immobilières · DGFiP</p>
-            <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Rechercher une vente immobilière</h1>
-            <p className="mt-2 text-sm text-slate-500">Parcourez les ventes publiées par année, territoire, prix, surface et type de bien.</p>
-            {availableYears.length > 0 && <p className="mt-2 text-xs text-slate-500">Années consultables : {availableYears.at(-1)}–{availableYears[0]}.</p>}
-            {yearFilesError && <p role="alert" className="mt-2 text-sm text-red-700">{yearFilesError}</p>}
-          </div>
-          <div className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm text-slate-600">
-            <span className={`mr-2 inline-block h-2 w-2 rounded-full ${loadState === "ready" ? "bg-emerald-500" : "bg-amber-500"}`} />
-            {loadState === "ready" ? `Données du ${new Date(manifest?.generated_at ?? "").toLocaleDateString("fr-FR")}` : "Préparation des données"}
-          </div>
-        </div>
-
-        {loadState !== "ready" && (
-          <section aria-live="polite" className="mb-7 rounded-xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-950">
-            <strong>{loadState === "loading" ? "Chargement des données" : "Données en préparation"}</strong>
-            <p className="mt-1 text-amber-900/80">{loadState === "loading" ? "Vérification de la dernière publication." : loadMessage || "Aucune transaction n’est encore disponible."}</p>
-          </section>
-        )}
-
-        {placeRestoreMessage && <section role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-950"><p>{placeRestoreMessage}</p><button type="button" onClick={clearPlace} className="rounded-md border border-amber-900/20 bg-white px-3 py-2 font-medium">Effacer ce lieu</button></section>}
-
-        <section className={tab === "details" ? "hidden lg:block" : undefined} aria-label={`Indicateurs nationaux${year === "all" ? " sur toutes les années" : year ? ` pour ${year}` : ""}`}>
-          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2"><h2 className="text-sm font-semibold text-slate-700">France entière · {year === "all" ? "toutes les années sélectionnées" : year || "chargement…"}</h2>{year === "all" && <p className="text-xs text-slate-500">Les médianes se consultent par année ; elles ne sont pas additionnées entre millésimes.</p>}</div>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            ["Transactions", number(national?.transaction_count), year === "all" ? "cumul des années sélectionnées" : year ? `année ${year}` : "chargement de la période"],
-            ["Prix médian", euro(national?.median_price), year === "all" ? "choisissez une année" : "biens confondus"],
-            ["Prix médian au m²", euro(national?.median_price_per_m2), year === "all" ? "choisissez une année" : "biens bâtis renseignés"],
-            ["Surface médiane", national?.median_surface ? `${number(national.median_surface)} m²` : "—", year === "all" ? "choisissez une année" : "surface bâtie"],
-          ].map(([label, value, note]) => (
-            <article key={label} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm shadow-slate-900/[0.02]">
-              <p className="text-sm text-slate-500">{label}</p>
-              <p className="mt-3 text-2xl font-semibold tracking-tight">{value}</p>
-              <p className="mt-1 text-xs text-slate-400">{note}</p>
-            </article>
-          ))}
-          </div>
-        </section>
-
-        <section className="mt-7 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm shadow-slate-900/[0.02]">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
-            <div>
-              <p className="text-xs uppercase tracking-widest text-slate-400">Zone sélectionnée</p>
-              <h2 className="mt-1 text-xl font-semibold">{placeLabel}</h2>
+      <main className="flex-1">
+        {tab === "home" ? (
+          <div className="mx-auto max-w-3xl px-4 pb-20 pt-10 lg:pt-20">
+            <h1 ref={title} tabIndex={-1} className="text-xl">Les ventes immobilières, adresse par adresse</h1>
+            <p className="mt-3 text-md text-ink-2">
+              Le prix, la date et la surface de chaque vente enregistrée en France{coveredYears ? `, de ${coveredYears}` : ""}, d’après les données publiées par l’administration fiscale.
+            </p>
+            <div className="mt-7 flex">{searchBox(true)}</div>
+            {searchMessage && <p role="status" className="mt-3">{searchMessage}</p>}
+            <p className="mt-4 text-ink-2">Par exemple : {EXAMPLES.map((example, index) => <span key={example}>{index > 0 && ", "}<button type="button" className="link" onClick={() => tryExample(example)}>{example}</button></span>)}</p>
+            {loadNotice}
+            <div className="mt-10 flex flex-wrap items-end gap-x-6 gap-y-4 border-t border-line pt-6">
+              <label className="block">
+                <span className="label">Toutes les ventes d’un département</span>
+                <Select className="w-72" value="" disabled={!ready} onChange={(event) => browseDepartment(event.target.value)}>
+                  <option value="" disabled>Choisir un département</option>
+                  {departments.map((code) => <option key={code} value={code}>{departmentOption(code)}</option>)}
+                </Select>
+              </label>
+              <button type="button" className="btn" disabled={!ready} onClick={() => openTab("kpis")}>Prix médians par commune</button>
             </div>
-            <label className="flex items-center gap-2 text-sm text-slate-500">Année des ventes
-            <select value={year} onChange={(event) => { cancelRequest(); setYear(event.target.value); setPage(0); setSales([]); setSearch(null); setHasSearched(false); setSelectedSale(null); setResultCount(null); }} className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm text-slate-800">
-                {!year && <option value="" disabled>Chargement…</option>}<option value="all">Toutes les années</option>{availableYears.map((item) => <option key={item} value={item}>{item}</option>)}
-              </select>
-            </label>
-            <div className="flex rounded-lg bg-slate-100 p-1" role="tablist" aria-label="Type de vue">
-              <button role="tab" aria-selected={tab === "kpis"} onClick={() => setTab("kpis")}
-                className={`rounded-md px-4 py-2 text-sm font-medium ${tab === "kpis" ? "bg-white text-emerald-950 shadow-sm" : "text-slate-500"}`}>Indicateurs</button>
-              <button role="tab" aria-selected={tab === "details"} onClick={() => setTab("details")}
-                className={`rounded-md px-4 py-2 text-sm font-medium ${tab === "details" ? "bg-white text-emerald-950 shadow-sm" : "text-slate-500"}`}>Transactions</button>
-            </div>
-          </div>
-
-          {tab === "kpis" ? (
-            <div>
-              {placeHistory.length > 0 && <section className="border-b border-slate-200 bg-emerald-50/50 px-5 py-5" aria-labelledby="location-trend-title">
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div><p className="text-xs font-semibold uppercase tracking-wide text-emerald-900">{place?.address ? "Historique de la commune" : "Évolution de la commune"}</p><h3 id="location-trend-title" className="mt-1 text-lg font-semibold">Prix médian au m² · {place?.label}</h3><p className="mt-1 text-sm text-slate-600">Biens bâtis renseignés, toutes catégories confondues. Les millésimes peuvent être partiels. Le prix au m² ne porte que sur les ventes d’un seul bâtiment ; le nombre de ventes indiqué est le total de la commune.</p>{place?.address && <p className="mt-1 text-sm font-medium text-amber-900">L’adresse choisie sert à filtrer les transactions ; ces indicateurs historiques restent calculés à l’échelle de la commune.</p>}</div>
-                  <button type="button" onClick={() => { setTab("details"); void runDetailsQuery(0, appliedFilters); }} className="rounded-md border border-emerald-900/20 bg-white px-3 py-2 text-sm font-medium text-emerald-950">Afficher les transactions</button>
-                </div>
-                {placeHistory.length > 1 ? <div className="mt-4 overflow-x-auto">
-                  {(() => {
-                    const values = placeHistory.map((item) => Number(item.median_price_per_m2 ?? 0));
-                    const positive = values.filter((value) => value > 0);
-                    if (!positive.length) return <p className="rounded-lg border border-emerald-900/10 bg-white px-4 py-3 text-sm text-slate-600">Aucun prix médian au m² exploitable n’est publié pour cette série.</p>;
-                    const min = Math.min(...positive);
-                    const max = Math.max(...positive);
-                    const span = max - min || max || 1;
-                    const points = placeHistory.map((item, index) => ({
-                      item,
-                      x: 24 + index * (552 / Math.max(1, placeHistory.length - 1)),
-                      y: 128 - ((Number(item.median_price_per_m2 ?? 0) - min) / span) * 96,
-                      valid: Number(item.median_price_per_m2) > 0,
-                    }));
-                    return <><svg viewBox="0 0 600 160" role="img" aria-label={`Évolution du prix médian au mètre carré à ${place?.label}`} className="h-40 min-w-[480px] w-full">
-                      <line x1="24" y1="130" x2="576" y2="130" stroke="#cbd5e1" strokeWidth="1" />
-                      {points.slice(1).map((point, index) => {
-                        const previous = points[index];
-                        return previous.valid && point.valid ? <line key={`segment-${point.item.year}`} x1={previous.x} y1={previous.y} x2={point.x} y2={point.y} stroke="#047857" strokeWidth="3" strokeLinecap="round" /> : null;
-                      })}
-                      {points.map((point) => <g key={point.item.year}>{point.valid && <><circle cx={point.x} cy={point.y} r="5" fill="#047857"/><text x={point.x} y={Math.max(12, point.y - 10)} textAnchor="middle" className="fill-emerald-950 text-[10px]">{euro(point.item.median_price_per_m2)}</text></>}<text x={point.x} y="151" textAnchor="middle" className="fill-slate-600 text-[11px]">{publishedPeriod(manifest, point.item.year)}</text></g>)}
-                    </svg><ul className="sr-only">{placeHistory.map((item) => <li key={item.year}>{publishedPeriod(manifest, item.year)} : {euro(item.median_price_per_m2)}, {number(item.transaction_count)} mutations totales</li>)}</ul></>;
-                  })()}
-                </div> : <p className="mt-4 rounded-lg border border-emerald-900/10 bg-white px-4 py-3 text-sm text-slate-600">{availableYears.every((item) => kpisByYear[item]) || yearFilesError ? "La série annuelle complète n’est pas disponible pour cette commune." : "Chargement des autres années…"}</p>}
-                <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-600">{placeHistory.map((item) => <span key={`trend-${item.year}`}><strong>{publishedPeriod(manifest, item.year)}</strong> · {number(item.transaction_count)} mutations au total · médiane {euro(item.median_price_per_m2)}/m²</span>)}</div>
-              </section>}
-              {place?.kind === "section" && <p className="border-b border-slate-200 bg-amber-50 px-5 py-3 text-sm text-amber-950">Les indicateurs ci-dessous sont ceux de la commune entière. Les ventes peuvent, elles, être filtrées sur la section cadastrale sélectionnée.</p>}
-              {place?.kind === "commune" && place.latitude !== undefined && !place.address && <p className="border-b border-slate-200 bg-amber-50 px-5 py-3 text-sm text-amber-950">Le lieu a été géolocalisé, mais aucun numéro ou nom de voie exploitable n’a été identifié. Les ventes affichées seront celles de la commune.</p>}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3"><label className="sr-only" htmlFor="commune-filter">Filtrer les communes</label><input id="commune-filter" value={communeQuery} onChange={(event) => { setCommuneQuery(event.target.value); setCommunePage(0); }} placeholder="Filtrer une commune, un code postal ou INSEE…" className="h-10 min-w-[260px] rounded-md border border-slate-300 bg-white px-3 text-sm"/><p className="text-sm text-slate-500">{year === "all" ? <>{number(communeCount)} résultats commune-année · {number(distinctCommuneCount)} communes distinctes</> : <>{number(distinctCommuneCount)} commune{distinctCommuneCount === 1 ? "" : "s"} · {number(communeCount)} résultats</>}</p><div className="flex items-center gap-2"><label className="text-xs text-slate-500">Lignes<select value={communePageSize} onChange={(event) => { setCommunePageSize(Number(event.target.value)); setCommunePage(0); }} className="ml-1 h-9 rounded-md border border-slate-300 bg-white px-2"><option value={100}>100</option><option value={250}>250</option><option value={500}>500</option></select></label><button disabled={communePage === 0} onClick={() => setCommunePage((value) => Math.max(0, value - 1))} className="rounded border px-2 py-1 text-xs disabled:opacity-40">Précédent</button><span className="text-xs text-slate-500">Page {communePage + 1} / {Math.max(1, Math.ceil(communeCount / communePageSize))}</span><button disabled={(communePage + 1) * communePageSize >= communeCount} onClick={() => setCommunePage((value) => value + 1)} className="rounded border px-2 py-1 text-xs disabled:opacity-40">Suivante</button></div></div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[900px] border-collapse text-left text-sm">
-                <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
-                  <tr>{([{key:"commune", label:"Commune"},{key:"year",label:"Année"},{key:"transaction_count",label:"Ventes"},{key:"median_price",label:"Prix médian"},{key:"median_price_per_m2",label:"€/m² médian"},{key:"median_surface",label:"Surface médiane"}] as Array<{key:KpiSort;label:string}>).map(({key,label}) => <th key={key} className="px-5 py-3 font-medium"><button onClick={() => setCommuneSort((current) => ({ column:key, direction:current.column === key && current.direction === "ASC" ? "DESC" : "ASC" }))}>{label}{communeSort.column === key ? (communeSort.direction === "ASC" ? " ↑" : " ↓") : ""}</button></th>)}<th className="px-5 py-3 font-medium">Fourchette €/m²</th><th className="px-5 py-3 font-medium">Explorer</th></tr>
-                </thead>
-                <tbody>
-                  {visibleCommunes.map((item) => (
-                    <tr key={`${item.insee_code}-${item.year}`} className="border-t border-slate-100 hover:bg-emerald-50/40">
-                      <td className="px-5 py-3 font-medium"><button type="button" onClick={() => { const found = places.find((candidate) => candidate.kind === "commune" && candidate.insee_code === item.insee_code); if (found) choosePlace(found); }} className="text-left underline decoration-emerald-900/30 underline-offset-2 hover:text-emerald-900">{item.commune}</button><span className="ml-2 text-xs font-normal text-slate-400">{item.code_postal ?? item.insee_code}</span></td>
-                      <td className="px-5 py-3">{item.year}</td>
-                      <td className="px-5 py-3">{number(item.transaction_count)}</td>
-                      <td className="px-5 py-3">{euro(item.median_price)}</td>
-                      <td className="px-5 py-3">{euro(item.median_price_per_m2)}</td>
-                      <td className="px-5 py-3">{item.median_surface ? `${number(item.median_surface)} m²` : "—"}</td>
-                      <td className="px-5 py-3 text-slate-500">{euro(item.p25_price_per_m2)} – {euro(item.p75_price_per_m2)}</td>
-                      <td className="px-5 py-3"><button onClick={() => { const found = places.find((candidate) => candidate.kind === "commune" && candidate.insee_code === item.insee_code); if (found) { choosePlace(found); setYear(String(item.year)); setTab("details"); setHasSearched(true); } }} className="font-medium text-emerald-900 underline underline-offset-2">Voir les ventes</button></td>
-                    </tr>
-                  ))}
-                  {visibleCommunes.length === 0 && <tr><td colSpan={8} className="px-5 py-12 text-center text-slate-500">{loadState === "ready" && !yearLoaded ? "Chargement des indicateurs…" : loadState === "ready" ? "Aucune commune dans cette sélection." : "Les indicateurs apparaîtront dès que les données seront publiées."}</td></tr>}
-                </tbody>
-              </table>
-            </div>
-            </div>
-          ) : (
-            <div className="grid lg:grid-cols-[260px_minmax(0,1fr)]">
-              {hasSearched && <button type="button" aria-expanded={filtersOpen} aria-controls="sale-filters" onClick={() => setFiltersOpen((open) => !open)} className="mx-5 mt-4 h-11 rounded-md border border-slate-300 bg-white text-sm font-semibold text-emerald-950 lg:hidden">{filtersOpen ? "Masquer les filtres" : "Filtrer les ventes"}</button>}
-              <form id="sale-filters" className={`space-y-4 border-b border-slate-200 bg-slate-50/70 p-5 lg:block lg:border-b-0 lg:border-r ${hasSearched && !filtersOpen ? "hidden" : ""}`} onSubmit={(event) => { event.preventDefault(); const problem = validateFilters(filters); if (problem) { setDuckError(problem); return; } setDuckError(""); setFiltersOpen(false); setAppliedFilters(filters); setPage(0); setTab("details"); void runDetailsQuery(0, filters); }}>
-                <label className="block text-xs font-medium text-slate-600">Territoire<select value={place?.department ?? department} onChange={(event) => { clearPlace(); setDepartment(event.target.value); setFilter("department", event.target.value === "all" ? "" : event.target.value); }} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm"><option value="all">Toute la France</option>{Object.keys(manifest?.departments ?? {}).sort((a, b) => a.localeCompare(b, "fr", { numeric: true })).map((code) => <option key={code} value={code}>Département {code}</option>)}</select></label>
-                <label className="block text-xs font-medium text-slate-600">Code postal exact<input inputMode="numeric" value={filters.postalCode} onChange={(event) => setFilter("postalCode", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" placeholder="Ex. 75011" /></label>
-                <label className="block text-xs font-medium text-slate-600">Numéro ou voie<input value={filters.address} onChange={(event) => setFilter("address", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" placeholder="Ex. 12 rue de la Paix" /></label>
-                <div><label className="mb-1 block text-xs font-medium text-slate-600">Date de mutation · du</label><input type="date" value={filters.from} onChange={(event) => setFilter("from", event.target.value)} className="h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></div>
-                <div><label className="mb-1 block text-xs font-medium text-slate-600">Au</label><input type="date" value={filters.to} onChange={(event) => setFilter("to", event.target.value)} className="h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></div>
-                <div className="grid grid-cols-2 gap-2"><label className="text-xs font-medium text-slate-600">Prix min. (€)<input inputMode="decimal" value={filters.minPrice} onChange={(event) => setFilter("minPrice", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label><label className="text-xs font-medium text-slate-600">Prix max. (€)<input inputMode="decimal" value={filters.maxPrice} onChange={(event) => setFilter("maxPrice", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label></div>
-                <div className="grid grid-cols-2 gap-2"><label className="text-xs font-medium text-slate-600">Surface bâtie totale min. (m²)<input inputMode="decimal" value={filters.minSurface} onChange={(event) => setFilter("minSurface", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label><label className="text-xs font-medium text-slate-600">Max. (m²)<input inputMode="decimal" value={filters.maxSurface} onChange={(event) => setFilter("maxSurface", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label></div>
-                <div className="grid grid-cols-2 gap-2"><label className="text-xs font-medium text-slate-600">Terrain total min. (m²)<input inputMode="decimal" value={filters.minLand} onChange={(event) => setFilter("minLand", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label><label className="text-xs font-medium text-slate-600">Max. (m²)<input inputMode="decimal" value={filters.maxLand} onChange={(event) => setFilter("maxLand", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm" /></label></div>
-                <label className="block text-xs font-medium text-slate-600">Pièces principales<select value={filters.rooms} onChange={(event) => setFilter("rooms", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm"><option value="">Toutes</option>{[1, 2, 3, 4, 5, 6].map((count) => <option key={count} value={count}>{count}{count === 6 ? "+" : ""}</option>)}</select></label>
-                <label className="block text-xs font-medium text-slate-600">Type de bien<select value={filters.localType} onChange={(event) => setFilter("localType", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm"><option value="">Tous</option>{PROPERTY_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-                <label className="block text-xs font-medium text-slate-600">Nature de mutation<select value={filters.mutation} onChange={(event) => setFilter("mutation", event.target.value)} className="mt-1 h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm"><option value="">Toutes</option>{NATURES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-                <div className="flex gap-2"><button disabled={querying} className="h-10 flex-1 rounded-md bg-emerald-950 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" type="submit">{querying ? "Recherche…" : "Afficher les ventes"}</button><button type="button" onClick={() => { setFilters(EMPTY_FILTERS); setAppliedFilters(EMPTY_FILTERS); setPage(0); setResultCount(null); clearPlace(); }} className="h-10 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700">Réinitialiser</button></div>
-                <p className="text-xs leading-5 text-slate-500">La recherche nationale peut télécharger plusieurs fichiers Parquet. Choisir un département ou une commune réduit fortement le chargement.</p>
-              </form>
-              <div className="min-w-0 p-5">
-                <div className="relative mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-sm text-slate-600">{resultCount !== null ? `${number(resultCount)} vente${resultCount > 1 ? "s" : ""} · ${resultCount ? `${number(page * pageSize + 1)}–${number(Math.min((page + 1) * pageSize, resultCount))}` : "aucun résultat"}` : "Choisissez un territoire ou lancez une recherche nationale."}</p>
-                  <div className="flex flex-wrap items-center gap-2"><div className="flex rounded-md border border-slate-200 bg-white p-1" aria-label="Affichage des résultats">{([['list','Liste'],['split','Côte à côte'],['map','Carte']] as Array<[ResultsView,string]>).map(([value,label]) => <button key={value} type="button" aria-pressed={resultsView === value} onClick={() => setResultsView(value)} className={`rounded px-2 py-1 text-xs ${resultsView === value ? "bg-emerald-950 text-white" : "text-slate-600"}`}>{label}</button>)}</div><label className="text-xs text-slate-500">Lignes<select value={pageSize} onChange={(event) => { const size = Number(event.target.value); setPageSize(size); setPage(0); void runDetailsQuery(0, appliedFilters, sort, size); }} className="ml-1 h-9 rounded-md border border-slate-300 bg-white px-2 text-xs text-slate-800"><option value={25}>25</option><option value={50}>50</option><option value={100}>100</option></select></label><ColumnPicker columns={shownColumns} custom={columns !== null} onChange={chooseColumns} /><button onClick={() => void exportCsv()} disabled={!sales.length || querying} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-40">Exporter tous les résultats CSV</button><button disabled={querying || page === 0} onClick={() => void runDetailsQuery(0, appliedFilters)} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-40">« Première</button><button disabled={querying || page === 0} onClick={() => void runDetailsQuery(page - 1, appliedFilters)} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-40">‹ Précédente</button><button disabled={querying || resultCount === null || (page + 1) * pageSize >= resultCount} onClick={() => void runDetailsQuery(page + 1, appliedFilters)} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-40">Suivante ›</button><button disabled={querying || resultCount === null || (page + 1) * pageSize >= resultCount} onClick={() => void runDetailsQuery(Math.max(0, Math.ceil((resultCount ?? 0) / pageSize) - 1), appliedFilters)} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-40">Dernière »</button></div>
-                </div>
-                {duckError && <p role="alert" className="mb-3 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">{duckError}</p>}
-                {saleRestoreMessage && <p role="alert" className="mb-3 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-950">{saleRestoreMessage}<button type="button" className="ml-2 font-semibold underline" onClick={forgetSaleLink}>Effacer le lien de vente</button></p>}
-                {Object.entries(appliedFilters).filter(([key, value]) => Boolean(value) && key !== "department").length > 0 && <div className="mb-3 flex flex-wrap gap-2" aria-label="Filtres actifs">{Object.entries(appliedFilters).filter(([key, value]) => Boolean(value) && key !== "department").map(([key, value]) => <button key={key} onClick={() => { const next = { ...appliedFilters, [key]: "" }; setAppliedFilters(next); setFilters((current) => ({ ...current, [key]: "" })); setPage(0); void runDetailsQuery(0, next); }} className="rounded-full border border-emerald-900/20 bg-emerald-50 px-3 py-1 text-xs text-emerald-950">{key}: {value} ×</button>)}</div>}
-                {resultsView !== "map" && <SaleCards empty={emptyMessage} sales={sales} columns={shownColumns} selected={selectedSale?.key ?? null} onToggle={toggleSale} detail={saleDetail} />}
-                {resultsView !== "map" && <SaleTable empty={emptyMessage} sales={sales} columns={shownColumns} sort={sort} selected={selectedSale?.key ?? null} onToggle={toggleSale} detail={saleDetail}
-                  onSort={(nextSort) => { setSort(nextSort); setPage(0); void runDetailsQuery(0, appliedFilters, nextSort); }} />}
-                {resultsView !== "list" && <div className="mt-5">
-                  <div className="mb-2 flex items-end justify-between gap-3"><div><h3 className="font-semibold">Carte des mutations</h3><p className="mt-1 text-xs text-slate-500">Points géolocalisés et regroupés à mesure du zoom.</p></div><span className="text-xs text-slate-400">Fond © OpenStreetMap</span></div>
-                  {sales.some((sale) => sale.latitude !== null && sale.longitude !== null) ? <TransactionMap sales={sales} center={mapCenter} onSelect={selectSale} /> : <div className="grid min-h-64 place-items-center rounded-lg border border-dashed border-slate-300 bg-slate-50 px-5 text-center"><p className="max-w-lg text-sm text-slate-600">Aucune vente de cette page n’a de coordonnée parcellaire vérifiée. Les autres ventes restent consultables dans la liste.</p></div>}
-                  {geographyCoverage && <p className="mt-2 text-xs text-slate-500">Rapprochement parcellaire validé : {number(geographyCoverage.matched)} sur {number(geographyCoverage.total)} lignes ({new Intl.NumberFormat("fr-FR", { style: "percent", maximumFractionDigits: 1 }).format(geographyCoverage.rate)}) pour la période choisie. Source : DVF géolocalisées, Etalab.</p>}
-                </div>}
-                {resultsView === "map" && saleDetail && <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50/60 p-4">{saleDetail}</div>}
+            <dl className="mt-10 grid gap-x-8 gap-y-6 border-t border-line pt-6 sm:grid-cols-3">
+              <div>
+                <dt className="font-semibold">Source officielle</dt>
+                <dd className="mt-1 text-ink-2">« Demandes de valeurs foncières », publiées par la direction générale des Finances publiques sous Licence Ouverte 2.0.</dd>
               </div>
+              <div>
+                <dt className="font-semibold">Mise à jour</dt>
+                <dd className="mt-1 text-ink-2">{published ? `Données du ${published}. ` : ""}Une vente met plusieurs mois à être publiée : les derniers mois sont incomplets.</dd>
+              </div>
+              <div>
+                <dt className="font-semibold">Ce que ces données ne disent pas</dt>
+                <dd className="mt-1 text-ink-2">Ni l’étage, ni l’état du bien, ni son année de construction, ni son diagnostic énergétique. <button type="button" className="link" onClick={() => setMethodOpen(true)}>Méthode et limites</button></dd>
+              </div>
+            </dl>
+          </div>
+        ) : (
+          <div className="mx-auto max-w-[96rem] px-4 lg:px-8">
+            <div className="pt-5">
+              <h1 ref={title} tabIndex={-1} className="text-xl">{placeTitle}</h1>
+              {placeDetail && <p className="mt-1 text-ink-2">{placeDetail}</p>}
             </div>
-          )}
-        </section>
+            {searchMessage && <p role="status" className="mt-3">{searchMessage}</p>}
+            {placeRestoreMessage && <ErrorNote className="mt-3"><p>{placeRestoreMessage}</p>
+              <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                {placeRestoreMessage === PLACE_NOT_READ && <button type="button" className="link" onClick={() => window.location.reload()}>Recharger la page</button>}
+                <button type="button" className="link" onClick={clearPlace}>Oublier ce lieu</button>
+              </p>
+            </ErrorNote>}
+            {yearFilesError && placeRestoreMessage !== PLACE_NOT_READ && <ErrorNote className="mt-3">{yearFilesError}</ErrorNote>}
+            {loadNotice}
 
-        <footer className="mt-6 flex flex-wrap justify-between gap-3 text-xs leading-5 text-slate-500">
-          <p>Sources : <a className="underline decoration-slate-400 underline-offset-2 hover:text-emerald-900" href="https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres" target="_blank" rel="noreferrer">DGFiP — Demandes de valeurs foncières</a> · <a className="underline decoration-slate-400 underline-offset-2 hover:text-emerald-900" href="https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres-geolocalisees" target="_blank" rel="noreferrer">Etalab — DVF géolocalisées</a>, Licence Ouverte 2.0.</p>
-          <p>Coordonnées rapprochées à la parcelle, absentes si aucun rapprochement n’est fiable · Traitement local dans le navigateur · Site non indexé · Respect des conditions de réutilisation DVF.</p>
-        </footer>
-      </div>
-    </main>
+            <div className="no-print mt-3 flex flex-wrap items-end justify-between gap-x-6 border-b border-line">
+              <div className="tabs border-b-0" role="tablist" aria-label="Contenu de la page" onKeyDown={tabKeys}>
+                {(["details", "kpis"] as const).map((value) => (
+                  <button key={value} type="button" role="tab" id={`tab-${value}`} aria-selected={tab === value} aria-controls="tab-panel" tabIndex={tab === value ? 0 : -1}
+                    onClick={() => openTab(value)}>{value === "details" ? "Ventes" : "Indicateurs"}</button>
+                ))}
+              </div>
+              <label className="mb-1.5 flex items-center gap-2 text-ink-2">Année
+                <Select className="w-52" value={year} onChange={(event) => chooseYear(event.target.value)}>
+                  {!year && <option value="" disabled>Lecture…</option>}
+                  <option value="all">Toutes les années</option>
+                  {availableYears.map((item) => <option key={item} value={item}>{yearLabel(manifest, item)}</option>)}
+                </Select>
+              </label>
+            </div>
+
+            <div role="tabpanel" id="tab-panel" aria-labelledby={`tab-${tab}`}>
+              {tab === "kpis" ? (
+                <Indicators year={year} period={(item) => publishedPeriod(manifest, item)} national={national} loading={ready && !yearLoaded}
+                  place={place} placeTitle={placeTitle} history={placeHistory} historyPending={!yearFilesError && !availableYears.every((item) => kpisByYear[item])}
+                  rows={communeRows}
+                  onOpenPlace={(row) => choosePlace(communeOf(row), "kpis")}
+                  onSales={(row, forYear) => {
+                    const found = row ? communeOf(row) : place;
+                    if (!found) return;
+                    choosePlace(found);
+                    if (forYear !== null) setYear(String(forYear));
+                  }}
+                  onAllCommunes={clearPlace} onMethod={() => setMethodOpen(true)} />
+              ) : (
+                <div className="pb-6 pt-4">
+                  <div className="no-print">
+                    <FilterBar filters={filters} onChange={setFilter} onApply={() => applyFilters()} onReset={() => setFilters(placeFilters())} pending={pending} querying={querying}
+                      searched={hasSearched} aroundAddress={isLocated(place)} departments={departments} department={place?.department ?? department}
+                      onDepartment={() => undefined} problem={filterProblem} activeCount={tagCount} onMore={() => setFiltersOpen(true)} wide={wide}>
+                      <ViewSwitch view={resultsView} onChange={setResultsView} wide={false} />
+                    </FilterBar>
+                    {filterProblem && !filtersOpen && <ErrorNote className="mt-3">{filterProblem}</ErrorNote>}
+                    {tagCount > 0 && <div className="mt-3"><FilterTags applied={appliedFilters} onRemove={removeFilters} onClear={() => applyFilters(placeFilters())} /></div>}
+                  </div>
+
+                  {stopped ? (
+                    placeRestoreMessage ? <Empty title="Les ventes ne sont pas affichées"><p>Choisissez un lieu dans la barre de recherche, ou oubliez le lieu de ce lien pour continuer sans lui.</p></Empty> : null
+                  ) : !hasSearched ? (
+                    <Empty title={narrowScope ? "Les ventes ne sont pas encore affichées" : "Chercher dans toute la France"}>
+                      {narrowScope
+                        ? <p>Réglez les filtres si besoin, puis choisissez « Afficher les ventes ».</p>
+                        : <p>Cette recherche lit les données de chaque département et peut prendre plusieurs minutes. Choisir une commune, une adresse ou un département dans la barre de recherche est bien plus rapide. Pour la lancer quand même, choisissez « Afficher les ventes ».</p>}
+                    </Empty>
+                  ) : (
+                    <>
+                      <div className="mt-5 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+                        <div>
+                          <h2 className="text-lg" aria-live="polite" tabIndex={-1} data-results-title {...(resultCount !== null && !firstLoad ? { "data-result-count": resultCount } : {})}>{heading}</h2>
+                          {resultCount !== null && resultCount > 0 && <p className="num mt-0.5 text-sm text-ink-2">Ventes {count(page * pageSize + 1)} à {count(Math.min((page + 1) * pageSize, resultCount))}</p>}
+                        </div>
+                        <div className="no-print flex w-full items-center gap-2 lg:w-auto lg:flex-wrap">
+                          {wide && <ViewSwitch view={resultsView} onChange={setResultsView} wide />}
+                          {view !== "table" && <SortSelect className="min-w-0 flex-1 lg:flex-none" sort={sort} disabled={querying} onSort={(next) => { setSort(next); setPage(0); void runDetailsQuery(0, appliedFilters, next); }} />}
+                          {view !== "map" && <ColumnPicker columns={shownColumns} custom={columns !== null} onChange={chooseColumns} compact={!wide} />}
+                          <button type="button" className={`btn ${wide ? "" : "btn-icon"}`} onClick={() => void exportCsv()} disabled={!sales.length || querying}>
+                            <Icon name="download" /><span className={wide ? undefined : "sr-only"}>Télécharger</span><span className="sr-only"> toutes les ventes de la sélection, au format CSV</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {duckError && <ErrorNote className="mt-3"><p>{duckError}</p>{duckError === SEARCH_FAILED && <button type="button" className="link mt-1" onClick={requestSearch}>Réessayer</button>}</ErrorNote>}
+                      {saleRestoreMessage && <ErrorNote className="mt-3"><p>{saleRestoreMessage}</p><button type="button" className="link mt-1" onClick={forgetSaleLink}>Oublier ce lien</button></ErrorNote>}
+                      {search?.street && <Note className="mt-3">Les positions des parcelles ne sont pas disponibles pour cette période{since ? ` (elles commencent en ${since})` : ""} : les ventes affichées sont celles de la rue, quelle que soit la distance.</Note>}
+                      {search?.near?.since && <Note className="mt-3">Recherche par distance : seules les ventes depuis le {day(search.near.since)} ont une position. Les ventes plus anciennes ne sont pas affichées.</Note>}
+                      {search?.near && <Note className="mt-3">Recherche limitée au département de l’adresse, {departmentName(search.department)} : près de sa limite, des ventes du département voisin peuvent manquer.</Note>}
+
+                      {search && sales.length > 0 && <div className="mt-4">
+                        {search.narrow
+                          ? <SelectionFigures figures={figures?.key === search.key ? figures.rows : null} pending={figures?.key !== search.key} marketOnly={search.marketOnly} onMethod={() => setMethodOpen(true)} />
+                          : <Note>Les prix médians de la sélection sont calculés pour un département, une commune ou une adresse, pas pour toute la France.</Note>}
+                      </div>}
+
+                      <div className="mt-4">
+                        {firstLoad && view !== "map" ? <ListSkeleton />
+                          : firstLoad && unplacedYear && !mapCentre ? null
+                          : !sales.length && !querying ? nothing
+                          : view === "split" ? (
+                            <div className="grid gap-5 lg:grid-cols-[minmax(24rem,5fr)_7fr]">
+                              <div className="min-w-0">
+                                {covering ? <div className="border-t border-line pt-4">{saleDetail("column")}</div> : <>{saleRows}{pager}</>}
+                              </div>
+                              <div className="min-w-0">{noMap ? noMapNotice : map("sticky top-[calc(var(--top)+0.75rem)] h-[calc(100dvh-var(--top)-1.5rem)] min-h-96")}</div>
+                            </div>
+                          ) : view === "table" ? (
+                            <>
+                              <div aria-busy={querying} className={querying ? "opacity-60" : undefined}>
+                                <SaleTable sales={sales} columns={shownColumns} sort={sort} selected={selectedKey} onToggle={toggleSale} detail={saleDetail("row")}
+                                  onSort={(next) => { setSort(next); setPage(0); void runDetailsQuery(0, appliedFilters, next); }} />
+                              </div>
+                              {pager}
+                            </>
+                          ) : view === "map" ? (
+                            <>
+                              <div className={`grid gap-5 ${wide && selectedSale ? "lg:grid-cols-[minmax(0,1fr)_28rem]" : ""}`}>
+                                {noMap ? noMapNotice : map(wide ? "h-[calc(100dvh-var(--top)-6rem)] min-h-96" : "h-[70dvh] min-h-80")}
+                                {wide && selectedSale && <div className="h-[calc(100dvh-var(--top)-6rem)] min-h-96 overflow-y-auto pr-1">{saleDetail("column")}</div>}
+                              </div>
+                              {pager}
+                            </>
+                          ) : <>{saleRows}{pager}</>}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <footer className="border-t border-line">
+        <div className="mx-auto flex max-w-[96rem] flex-wrap items-baseline justify-between gap-x-8 gap-y-2 px-4 py-5 text-sm text-ink-2 lg:px-8">
+          <p>
+            Source : <a className="link" href={DVF_SOURCE} target="_blank" rel="noreferrer">Demandes de valeurs foncières</a> (DGFiP) et{" "}
+            <a className="link" href={POSITIONS_SOURCE} target="_blank" rel="noreferrer">DVF géolocalisées</a> (Etalab), Licence Ouverte 2.0.{published ? ` Données du ${published}.` : ""}
+          </p>
+          <button type="button" className="link no-print" onClick={() => setMethodOpen(true)}>Méthode et limites</button>
+        </div>
+      </footer>
+
+      <FilterSheet open={filtersOpen} onClose={() => setFiltersOpen(false)} filters={filters} onChange={setFilter} onApply={() => applyFilters()} onReset={() => setFilters(placeFilters())}
+        pending={pending} querying={querying} searched={hasSearched} aroundAddress={isLocated(place)} departments={departments} department={place?.department ?? department}
+        onDepartment={(code) => { clearPlace(); setDepartment(code); }} problem={filterProblem} wide={wide} />
+      <Sheet open={!wide && Boolean(selectedSale)} onClose={closeSale} title="Vente" full>{saleDetail("sheet")}</Sheet>
+      <Method open={methodOpen} onClose={() => setMethodOpen(false)} wide={wide} years={coveredYears} published={published} since={since} coverage={geographyCoverage} />
+    </div>
   );
 }
