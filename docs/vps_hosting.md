@@ -35,8 +35,52 @@ The VPS code is in `vps_ops`: `systemd/dvf-*.service`, `systemd/job-dvf-weekly-s
 cd fronts/web && npm ci --ignore-scripts && npm run build   # DVF_BASE=/ for its own domain
 ```
 
-DuckDB and its two extensions are served by the site, with pinned checksums. The only external
-requests are map tiles (OpenStreetMap) and address search (data.geopf.fr).
+DuckDB and its two extensions are served by the site, with pinned checksums. So are the typeface
+(Source Sans 3, `src/fonts/`, with its licence) and the icons, drawn inside the pages. The only
+external requests are map tiles (OpenStreetMap) and address search (data.geopf.fr).
+
+The policy sent with every page is in `vps_ops/compose/apps/dvf_explorer.caddy`: scripts, styles
+and fonts come from the site only (`script-src`, `style-src`, `font-src 'self'`). A style or a
+script written inside a page is refused, so the pages hold none; the theme is applied by the page
+script, and the map library only sets positions through the browser. After a change of look, open
+the pages with the browser console: a refused resource is reported there.
+
+## Publishing the pages
+
+The pages are the content of `fronts/web/dist`, copied to `/srv/dvf_explorer/web`. Files under
+`assets/` are named after their content and `index.html` names them: copy everything else first
+and `index.html` last, so that nobody gets a page whose files are missing. Keep a copy of the
+folder before, and delete the former `assets/` files only once the new pages are checked. A change
+of `dvf_explorer.caddy` needs a reload of Caddy.
+
+Checks before publishing: `npm test` (it covers the address of shared links,
+`tests/url-state.test.ts`, and the contrast of every colour pair of `src/styles.css`), then a few
+existing links opened on the new build: a commune, a filtered search, a section, an open sale. A
+link shared since the first version must show the same sales: parameters are never renamed.
+
+## What a page reads
+
+Measured on the published data of 2026-12-21 (13 years), first visit with an empty cache, as
+transferred:
+
+| Page | Total | Of which |
+| --- | --- | --- |
+| First screen | 5.9 MB | lists of places of the 2 most recent years 4.2 MB, indicators of the year shown 1.5 MB |
+| Link to a commune, sales of one year | 21.7 MB | search engine 8.5 MB, 3 lists of places 6.4 MB, sale file of the department and year 3.3 MB, indicators 1.7 MB, parcel positions 0.9 MB, map tiles 0.5 MB |
+| Link to an address, sales within 300 m | 17.2 MB | search engine 8.5 MB, 2 lists of places 4.2 MB, sale file 1.8 MB, indicators 1.5 MB, parcel positions 0.4 MB, map tiles 0.6 MB |
+| "Indicateurs" of a commune | 28.5 MB | indicators of the 13 years 21.8 MB, 3 lists of places 6.4 MB |
+
+The search engine is read with the first search, and the indicators of the other years only on
+the "Indicateurs" tab of a place. The eleven older lists of places (25.1 MB) are read in two
+cases: the place of a link is in none of the lists already read (an address with its position is
+taken from the link itself), or the visitor stops typing on a name that has fewer than eight
+suggestions there. They are needed: 2,012 communes of 35,060 had no sale in the two most recent
+years. A street or a numbered address is sent to the address service and does not read them.
+
+Until 2026-12-23, every link to a place read the 13 lists of places and the 13 indicator files,
+51 MB for these alone, against 8.1 MB now for a commune. Two changes of the exports would go
+further: one list of every place of every year (4.7 MB, against 29.2 MB for the thirteen yearly
+lists), and the trend of a commune without one national file per year.
 
 ## Relay network
 

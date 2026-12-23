@@ -70,6 +70,17 @@ et attribue clairement les données à la DGFiP en renvoyant vers data.gouv.fr.
 
 ### Sale explorer usability backlog
 
+**Redesign of the site (2026-12-23).** The site opens on a search; a commune, a cadastral
+section or an address shows its sales in one action, as a list beside the map, as a table or on
+the map alone, with the indicators on a second tab. One result is one sale: the rows of the same
+date, nature, price and commune. A numbered address is searched by distance on the published
+parcel positions (150 m to 1 km, inside its department), and by street name for the years
+without positions. Shared links keep every parameter: `fronts/web/src/url-state.ts` reads and
+writes them, with tests, and the former and the new pages were compared on the published data.
+Keyboard journeys were checked in a browser; an accessibility audit with tools and users is
+still to do (UI-009). Still open: the indicators give one median for all property types, and a
+search by distance stops at the department border. The items below keep their history.
+
 - **UI-001 — Result semantics and detail (implemented):** define a result as a source row and
   clearly explain when one mutation spans multiple properties or parcels.
 - **UI-002 — National search (partially implemented):** search every published
