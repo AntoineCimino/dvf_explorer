@@ -59,6 +59,40 @@ export function Method({ open, onClose, wide, years, published, since, coverage 
           de marché, sauf si vous filtrez sur l’une de ces natures.
         </p>
       </Part>
+      <Part title="Les ventes d’une même parcelle, d’un même bien">
+        <p>
+          Dans le détail d’une vente, « Sur la même parcelle » liste les autres ventes qui ont une ligne sur sa parcelle, sur
+          toutes les années publiées et sans tenir compte des filtres. Une vente qui porte sur plusieurs parcelles est
+          rattachée à celle qui porte un bâtiment, sinon à la première dans l’ordre du cadastre.
+        </p>
+        <p>
+          DVF ne donne pas d’identifiant aux biens. Le site reconnaît un bien vendu plusieurs fois quand les ventes portent
+          exactement sur les mêmes lots des mêmes parcelles ou, sans lots, sur les mêmes parcelles avec un seul logement ou
+          local, du même type et de la même surface. Il affiche alors l’écart entre deux prix publiés et le temps écoulé,
+          jamais un taux par an.
+        </p>
+        <p>
+          Aucune évolution n’est affichée pour un échange, une expropriation, un prix non publié, deux ventes du même jour,
+          une vente en l’état futur d’achèvement, ni pour une vente de plus de cinq lots, dont seuls les cinq premiers sont
+          publiés.
+        </p>
+        <p>
+          DVF ne dit pas si des travaux ont été faits entre deux ventes, si une vente ne portait que sur une part du bien, ni
+          si les lots d’un immeuble ont été renumérotés : une évolution compare deux prix, elle ne mesure pas une plus-value.
+        </p>
+      </Part>
+      <Part title="Les ventes d’une adresse">
+        <p>
+          Autour d’une adresse, « À cette adresse » réunit les ventes publiées avec le même numéro, le même indice de
+          répétition (bis, ter) et le même nom de voie, dans la même commune. DVF abrège les noms de voie (« MAL » pour
+          maréchal) et les coupe à 26 caractères : le site en tient compte.
+        </p>
+        <p>
+          Quand DVF écrit la voie autrement, une vente est retenue si elle porte ce numéro sur une parcelle située à moins de
+          100 m de l’adresse, dans une voie dont le nom finit par le même mot. Une vente publiée sans numéro, ou sous une
+          adresse différente, n’y figure pas.
+        </p>
+      </Part>
       <Part title="Ce que DVF ne dit pas">
         <p>
           Ni l’étage, ni l’état du bien, ni son année de construction, ni son diagnostic énergétique, ni la présence d’un
@@ -80,8 +114,9 @@ export function Method({ open, onClose, wide, years, published, since, coverage 
       <Part title="La carte et les distances">
         <p>
           Un repère indique la parcelle cadastrale, pas l’entrée du bien. Les distances sont mesurées jusqu’à la parcelle et
-          arrondies à 10 m.{since ? ` Ce site ne dispose des positions que depuis ${since} : les ventes plus anciennes s’affichent dans la liste, pas sur la carte.` : ""}
+          arrondies à 10 m.{since ? ` Ce site ne dispose des positions que depuis ${since}. Une parcelle ne change pas de place : une vente plus ancienne est donc placée sur la carte quand sa parcelle a été vendue depuis, et s’affiche sinon dans la liste seulement.` : ""}
         </p>
+        {since && <p>Autour d’une adresse, la recherche par distance suit la même règle : avant {since}, une vente n’est trouvée que si sa parcelle a été vendue depuis. Les ventes de l’adresse elle-même sont trouvées par son texte, quelle que soit leur date.</p>}
         <p>La recherche autour d’une adresse ne sort pas du département de cette adresse : près de sa limite, les ventes du département voisin ne sont pas affichées.</p>
         {coverage && <p>Pour {coverage.period}, {share(coverage.rate)} des lignes publiées ont une position ({count(coverage.matched)} sur {count(coverage.total)}).</p>}
       </Part>

@@ -3,21 +3,26 @@ import test from "node:test";
 import { namedCommunes, namedPlaces, neededYears } from "../src/year-files.ts";
 
 const years = ["2026", "2025", "2024", "2014"];
+const needs = { years, year: "2026", indicators: false, hasPlace: false, everyPlace: false };
 
-test("the first screen reads one year of indicators and the recent places", () => {
-  assert.deepEqual(neededYears({ years, year: "2026", hasPlace: false, everyPlace: false }),
-    { kpis: ["2026"], places: ["2026", "2025"] });
+test("the first screen and the sales read no indicator, and the recent places only", () => {
+  assert.deepEqual(neededYears(needs), { kpis: [], places: ["2026", "2025"] });
+  assert.deepEqual(neededYears({ ...needs, year: "all", hasPlace: true }), { kpis: [], places: ["2026", "2025"] });
+});
+
+test("the indicators read the year shown, or every year for a place and for every year", () => {
+  assert.deepEqual(neededYears({ ...needs, indicators: true }).kpis, ["2026"]);
+  assert.deepEqual(neededYears({ ...needs, indicators: true, hasPlace: true }).kpis, years);
+  assert.deepEqual(neededYears({ ...needs, indicators: true, year: "all" }).kpis, years);
 });
 
 test("an old year also brings its own places", () => {
-  assert.deepEqual(neededYears({ years, year: "2014", hasPlace: false, everyPlace: false }),
-    { kpis: ["2014"], places: ["2026", "2025", "2014"] });
+  assert.deepEqual(neededYears({ ...needs, indicators: true, year: "2014" }), { kpis: ["2014"], places: ["2026", "2025", "2014"] });
 });
 
-test("a place needs every indicator, an unknown name needs every place", () => {
-  assert.deepEqual(neededYears({ years, year: "2026", hasPlace: true, everyPlace: false }).kpis, years);
-  assert.deepEqual(neededYears({ years, year: "2026", hasPlace: false, everyPlace: true }).places, years);
-  assert.deepEqual(neededYears({ years, year: "all", hasPlace: false, everyPlace: false }), { kpis: years, places: years });
+test("every year shown together does not read the older places, an unknown name does", () => {
+  assert.deepEqual(neededYears({ ...needs, year: "all" }).places, ["2026", "2025"]);
+  assert.deepEqual(neededYears({ ...needs, everyPlace: true }).places, years);
 });
 
 test("rows without a commune name cannot break the search or the table", () => {

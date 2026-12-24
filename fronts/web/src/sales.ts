@@ -37,6 +37,7 @@ export type Sale = {
   pricePerM2: number | null;
   latitude: number | null;
   longitude: number | null;
+  parcelKey: string | null; // The parcel where its pin is, as the published positions name it.
 };
 
 export const SALE_FIELD_LABELS = [
@@ -180,8 +181,13 @@ const decimal = (value: unknown) => {
   const parsed = typeof value === "number" ? value : Number(text(value).replace(/\s/g, "").replace(",", "."));
   return Number.isFinite(parsed) ? parsed : null;
 };
-const parcel = (row: Row) => [row.prefixe_section, row.section, row.no_plan].map(text).filter(Boolean).join(" ");
+/** "EC 58": a parcel as the page writes it. */
+export const parcelName = (row: Row) => [row.prefixe_section, row.section, row.no_plan].map(text).filter(Boolean).join(" ");
+/** The order of the query engine for parcel keys: character by character, whatever the language of the device. */
+const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const LOTS = [1, 2, 3, 4, 5] as const;
+/** The lot numbers of one row: five at most are published. */
+export const lotsOf = (row: Row) => LOTS.map((index) => text(row[`lot_${index}`])).filter(Boolean);
 const total = (values: number[]) => values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) * 100) / 100 : null;
 
 /**
@@ -192,7 +198,7 @@ function units(rows: Row[]): Unit[] {
   const found = new Map<string, { row: Row; perLand: Map<string, number> }>();
   for (const row of rows) {
     if (!text(row.type_local)) continue;
-    const id = JSON.stringify([parcel(row), row.type_local, row.surface_reelle_bati, row.nombre_pieces_principales,
+    const id = JSON.stringify([parcelName(row), row.type_local, row.surface_reelle_bati, row.nombre_pieces_principales,
       row.no_voie, row.btq, row.voie, ...LOTS.map((index) => row[`lot_${index}`])].map(text));
     const land = JSON.stringify([row.nature_culture, row.nature_culture_speciale, row.surface_terrain].map(text));
     const unit = found.get(id) ?? { row, perLand: new Map() };
@@ -206,8 +212,8 @@ function units(rows: Row[]): Unit[] {
     rooms: decimal(row.nombre_pieces_principales) || null,
     surface: decimal(row.surface_reelle_bati) || null,
     address: address(row),
-    parcel: parcel(row),
-    lots: LOTS.map((index) => text(row[`lot_${index}`])).filter(Boolean),
+    parcel: parcelName(row),
+    lots: lotsOf(row),
   })).sort((left, right) => rank(left) - rank(right) || (right.surface ?? 0) - (left.surface ?? 0));
 }
 
@@ -237,17 +243,19 @@ export function buildSale(key: string, rows: Row[]): Sale {
   const carrez = new Map<string, number>();
   for (const row of rows) {
     const land = decimal(row.surface_terrain);
-    if (land) lands.set(JSON.stringify([parcel(row), text(row.nature_culture), text(row.nature_culture_speciale), land]), land);
+    if (land) lands.set(JSON.stringify([parcelName(row), text(row.nature_culture), text(row.nature_culture_speciale), land]), land);
     for (const index of LOTS) {
       const surface = decimal(row[`carrez_${index}`]);
-      if (surface) carrez.set(JSON.stringify([parcel(row), text(row[`lot_${index}`])]), surface);
+      if (surface) carrez.set(JSON.stringify([parcelName(row), text(row[`lot_${index}`])]), surface);
     }
   }
   const surface = total(buildings.flatMap((unit) => unit.surface ? [unit.surface * unit.count] : []));
   const price = decimal(rows[0].valeur_fonciere);
   // The address of the main property first, then the others.
   const addresses = [...new Set([...list.map((unit) => unit.address), ...rows.map(address)])].filter(Boolean);
-  const located = rows.find((row) => decimal(row.latitude) !== null && decimal(row.longitude) !== null);
+  // One pin per sale, on one of its parcels: one with a building first, then the smallest key. The same rule as `pinsSql`.
+  const [located] = rows.filter((row) => decimal(row.latitude) !== null && decimal(row.longitude) !== null).sort((left, right) =>
+    Number(isBuilding(text(right.type_local))) - Number(isBuilding(text(left.type_local))) || compare(text(left.parcel_key), text(right.parcel_key)));
   return {
     key, rows, units: list, addresses, surface, price,
     date: text(rows[0].date_mutation),
@@ -262,6 +270,7 @@ export function buildSale(key: string, rows: Row[]): Sale {
     pricePerM2: buildingCount === 1 && surface && price ? price / surface : null,
     latitude: located ? decimal(located.latitude) : null,
     longitude: located ? decimal(located.longitude) : null,
+    parcelKey: located ? text(located.parcel_key) || null : null,
   };
 }
 
@@ -395,6 +404,28 @@ export function figuresSql(source: string, conditions: Conditions, marketOnly: b
     GROUP BY kind ORDER BY used DESC, kind`;
 }
 
+/** Price per square metre of one property type for one year of the selection. */
+export type YearFigures = { kind: Kind; year: number; used: number; median: number };
+
+/** The same sales as `figuresSql`, one line per property type and per year: a median over every year mixes the prices of the first and of the last. */
+export function yearlyFiguresSql(source: string, conditions: Conditions, marketOnly: boolean) {
+  return `WITH ${selection(source, conditions)}
+    SELECT kind, CAST(EXTRACT(YEAR FROM date_mutation) AS INTEGER) AS year, count(*) AS used, median(price_per_m2) AS median
+    FROM matched LEFT JOIN lands USING (sale_key) LEFT JOIN buildings USING (sale_key)
+    ${where([...conditions.totals, "price_per_m2 IS NOT NULL", ...(marketOnly ? ["nature NOT IN ('Echange', 'Expropriation')"] : [])])}
+    GROUP BY kind, year ORDER BY year, used DESC, kind`;
+}
+
+export function toYearly(rows: Row[]): YearFigures[] {
+  const found = new Map<string, YearFigures>();
+  for (const row of rows) {
+    const line = { kind: kindOfType(text(row.kind)), year: Number(row.year), used: Number(row.used), median: Number(row.median) };
+    // As in `toFigures`: of two types shown as one, the largest group of the year is kept.
+    if (!found.has(`${line.kind}:${line.year}`)) found.set(`${line.kind}:${line.year}`, line);
+  }
+  return [...found.values()];
+}
+
 export function toFigures(rows: Row[]): KindFigures[] {
   const byKind = new Map<Kind, KindFigures>();
   for (const row of rows) {
@@ -411,19 +442,42 @@ export function toFigures(rows: Row[]): KindFigures[] {
 const parcelKeySql = (table = "") => `${table}insee_code || lpad(coalesce(nullif(${table}prefixe_section, ''), '0'), 3, '0')
   || lpad(coalesce(${table}section, ''), 2, '0') || lpad(coalesce(${table}no_plan, ''), 4, '0')`;
 
-/** Parcels whose published position is within `metres` of a point. Positions exist from July 2021. */
+/** The same identifier, built from one row. Null when the row names no parcel. */
+export function parcelKey(row: Row) {
+  const [section, plan] = [text(row.section), text(row.no_plan)];
+  if (!section || !plan) return null;
+  const padded = (value: string, length: number) => value.padStart(length, "0").slice(0, length);
+  return `${text(row.insee_code)}${padded(text(row.prefixe_section) || "0", 3)}${padded(section, 2)}${padded(plan, 4)}`;
+}
+
+/**
+ * Parcels within `metres` of a point. A parcel has one position, the most recent published, as on the map
+ * (`positionsSql`): a sale of any year is found by distance once its parcel is known.
+ */
 export function nearParcelsSql(geography: string, latitude: number, longitude: number, metres: number) {
   const north = metres / 111_320;
   const east = metres / (111_320 * Math.cos(latitude * Math.PI / 180));
-  return `SELECT DISTINCT parcel_key FROM ${geography}
-    WHERE latitude BETWEEN ${latitude - north} AND ${latitude + north} AND longitude BETWEEN ${longitude - east} AND ${longitude + east}
+  const around = `latitude BETWEEN ${latitude - north} AND ${latitude + north} AND longitude BETWEEN ${longitude - east} AND ${longitude + east}`;
+  // Only the parcels seen around the point have their position worked out, not those of a whole department.
+  return `SELECT parcel_key FROM (${positionsSql(geography, `SELECT parcel_key FROM ${geography} WHERE ${around}`)})
+    WHERE ${around}
       AND 2 * 6371008.8 * asin(sqrt(pow(sin(radians(latitude - ${latitude}) / 2), 2)
         + cos(radians(${latitude})) * cos(radians(latitude)) * pow(sin(radians(longitude - ${longitude}) / 2), 2))) <= ${metres}`;
 }
 
-/** Condition on one row: its parcel is one of these. */
-export const nearCondition = (parcels: string[]) => parcels.length
-  ? `${parcelKeySql()} IN (${parcels.map((key) => `'${key.replaceAll("'", "''")}'`).join(", ")})` : "FALSE";
+const quoted = (values: string[]) => values.map((value) => `'${value.replaceAll("'", "''")}'`).join(", ");
+
+/**
+ * Condition on one row: its parcel is one of these. They are given as a table, which the engine looks up at
+ * once: written as a plain list, every row is compared with every key, and a kilometre over every year takes minutes.
+ */
+export const nearCondition = (parcels: string[]) => parcels.length ? `${parcelKeySql()} IN (SELECT unnest([${quoted(parcels)}]))` : "FALSE";
+
+/**
+ * Condition on a sale: its commune holds one of these parcels, whose key starts with the code of the commune, or is
+ * one of `communes`. The other communes are not read.
+ */
+export const nearCommunes = (parcels: string[], communes: string[] = []) => `insee_code IN (${quoted([...new Set([...communes, ...parcels.map((key) => key.slice(0, 5))])])})`;
 
 export type PageKey = { sale_key: string; insee_code: string; day: string; total?: unknown };
 
@@ -436,25 +490,131 @@ export function pageRowsSql(source: string, geography: string, conditions: Condi
     `SELECT unnest([${list(keys.map((key) => key.sale_key))}]) AS sale_key`);
 }
 
-/** All source rows of the sales returned by `keys`, a query with a `sale_key` column. */
+/**
+ * One position per parcel, the most recent published: a parcel does not move from one year to the next,
+ * so a sale of any year is placed once its parcel is known. `parcels`: a query naming the only ones wanted.
+ */
+export const positionsSql = (geography: string, parcels = "") =>
+  `SELECT parcel_key, arg_max(latitude, date_mutation) AS latitude, arg_max(longitude, date_mutation) AS longitude
+    FROM ${geography} ${parcels ? `WHERE parcel_key IN (${parcels})` : ""} GROUP BY parcel_key`;
+
+/** All source rows of the sales returned by `keys`, a query with a `sale_key` column. With positions, each row also names its parcel (`parcel_key`). */
 export function rowsSql(source: string, geography: string, conditions: Conditions, keys: string, withRowKey = true) {
   const kept = `SELECT *, ${SALE_KEY_SQL} AS sale_key FROM ${source} ${where(conditions.sale)}`;
-  const sales = `(SELECT * FROM (${kept}) WHERE sale_key IN (SELECT sale_key FROM (${keys})))`;
+  const sales = `SELECT * FROM (${kept}) WHERE sale_key IN (SELECT sale_key FROM (${keys}))`;
+  // Only the positions of the parcels of these sales are worked out: a page must not wait for those of a whole department.
   const joined = geography
-    ? `SELECT sale.* EXCLUDE (latitude, longitude), coalesce(geo.latitude, sale.latitude) AS latitude,
-         coalesce(geo.longitude, sale.longitude) AS longitude
-       FROM ${sales} AS sale LEFT JOIN ${geography} AS geo
-         ON sale.date_mutation = geo.date_mutation
-         AND lpad(sale.no_disposition, 6, '0') = geo.no_disposition
-         AND lpad(sale.code_departement, 3, '0') = lpad(geo.department, 3, '0')
-         AND ${parcelKeySql("sale.")} = geo.parcel_key`
-    : `SELECT * FROM ${sales}`;
+    ? `WITH sale AS MATERIALIZED (SELECT *, ${parcelKeySql()} AS parcel_key FROM (${sales}))
+       SELECT sale.* EXCLUDE (latitude, longitude), coalesce(geo.latitude, sale.latitude) AS latitude, coalesce(geo.longitude, sale.longitude) AS longitude
+       FROM sale LEFT JOIN (${positionsSql(geography, "SELECT parcel_key FROM sale")}) AS geo USING (parcel_key)`
+    : sales;
   // The export skips the row key: hashing and sorting every row is slow and it is not written.
   return withRowKey ? `SELECT *, ${SOURCE_ROW_KEY_SQL} AS source_row_key FROM (${joined}) ORDER BY sale_key, source_row_key`
     : `${joined} ORDER BY sale_key`;
 }
 
-/** Sale targeted by a shared link: a sale, or a source row in older links. */
-export const linkedSaleSql = (source: string, conditions: Conditions, wanted: string) =>
+/**
+ * Sale targeted by a shared link. `older`: links shared before sales were grouped name one published row;
+ * every row is then compared, which is slow, so the key of a sale is looked for alone first.
+ */
+export const linkedSaleSql = (source: string, conditions: Conditions, wanted: string, older = false) =>
   `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day FROM ${source} ${where([...conditions.sale,
-    `'${wanted.replaceAll("'", "''")}' IN (${SALE_KEY_SQL}, ${SOURCE_ROW_KEY_SQL}, mutation_key)`])} ORDER BY sale_key LIMIT 1`;
+    `'${wanted.replaceAll("'", "''")}' IN (${SALE_KEY_SQL}${older ? `, ${SOURCE_ROW_KEY_SQL}, mutation_key` : ""})`])} ORDER BY sale_key LIMIT 1`;
+
+/* ---------- The history of a parcel and of an address ---------- */
+
+/** Beyond, the history of a place is not read whole: the most recent sales are shown, and the page says how many there are. */
+export const HISTORY_SALES = 200;
+
+/**
+ * Keys of the sales that have a row meeting `condition`, whatever the search: the most recent first, after those
+ * `first` names, with their number before the limit (`total`). `except`: a sale left out, the one already shown.
+ */
+function relatedSql(source: string, condition: string, first: string, except: string, limit: number) {
+  return `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, count(*) OVER () AS total
+    FROM ${source} WHERE ${condition} GROUP BY ${GROUP_SQL} ${except ? `HAVING ${SALE_KEY_SQL} <> '${except.replaceAll("'", "''")}'` : ""}
+    ORDER BY ${first ? `${first} DESC, ` : ""}date_mutation DESC, sale_key LIMIT ${limit}`;
+}
+
+/**
+ * The other sales with a row on one parcel, over every file given. Those that share a lot number of the open sale
+ * (`lots`, on that parcel) come first: beyond the limit, the same flat sold earlier is still found.
+ */
+export function parcelSalesSql(source: string, parcel: string, lots: string[] = [], except = "", limit = HISTORY_SALES) {
+  const shared = lots.length ? `bool_or(${LOTS.map((index) => `lot_${index} IN (${quoted(lots)})`).join(" OR ")})` : "";
+  // The key of a parcel starts with the code of its commune: the other communes are not read.
+  return relatedSql(source, `insee_code = ${quoted([parcel.slice(0, 5)])} AND ${parcelKeySql()} = ${quoted([parcel])}`, shared, except, limit);
+}
+
+/** The sales with a row at one address: `condition` comes from `atAddressCondition`. */
+export const addressSalesSql = (source: string, condition: string, limit = HISTORY_SALES) => relatedSql(source, condition, "", "", limit);
+
+/* ---------- Pins of the map ---------- */
+
+/** One pin per parcel: the number of sales placed on it and the most recent one, which the pin opens. */
+export type Pin = { parcel: string; latitude: number; longitude: number; sales: number; kind: Kind; price: number | null; day: string; sale: PageKey };
+/** Beyond, grouping the pins on the map freezes the page for several seconds. */
+export const MAP_PINS = 30_000;
+
+/** The rule of `saleKind`, on one line of `kinds` below. */
+const KIND_SQL = `CASE WHEN types > 1 THEN 'other' WHEN types = 1 THEN CASE type WHEN 'Appartement' THEN 'flat' WHEN 'Maison' THEN 'house' ELSE 'premises' END
+  WHEN land AND NOT units THEN 'land' ELSE 'other' END`;
+
+/**
+ * One line per parcel that holds a sale of the selection, the same sales as `pageSql`. A sale is counted on one
+ * parcel, the one `buildSale` gives it. `parcels` and `located` count the parcels and the sales placed, before the limit.
+ */
+export function pinsSql(source: string, geography: string, conditions: Conditions, limit = MAP_PINS) {
+  return `WITH ${selection(source, conditions)},
+    chosen AS (
+      SELECT sale_key, date_mutation, insee_code, sale_price
+      FROM matched LEFT JOIN lands USING (sale_key) LEFT JOIN buildings USING (sale_key) ${where(conditions.totals)}),
+    positions AS (${positionsSql(geography)}),
+    parts AS (SELECT sale_key, ${parcelKeySql()} AS parcel_key, bool_or(${BUILDING_SQL}) AS built FROM kept GROUP BY ALL),
+    placed AS (
+      SELECT sale_key, arg_min(parcel_key, (NOT built, parcel_key)) AS parcel_key
+      FROM parts JOIN positions USING (parcel_key) GROUP BY sale_key),
+    kinds AS (
+      SELECT sale_key, count(DISTINCT type_local) FILTER (WHERE ${BUILDING_SQL}) AS types, any_value(type_local) FILTER (WHERE ${BUILDING_SQL}) AS type,
+        bool_or(coalesce(type_local, '') <> '') AS units, bool_or(coalesce(nature_culture, '') <> '') AS land
+      FROM kept GROUP BY sale_key),
+    pins AS (
+      SELECT parcel_key, count(*) AS sales, arg_max(sale_key, (date_mutation, sale_key)) AS sale_key,
+        CASE WHEN count(DISTINCT ${KIND_SQL}) = 1 THEN any_value(${KIND_SQL}) ELSE 'other' END AS kind
+      FROM placed JOIN chosen USING (sale_key) JOIN kinds USING (sale_key) GROUP BY parcel_key)
+    SELECT parcel_key, latitude, longitude, sales, kind, sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day, sale_price AS price,
+      count(*) OVER () AS parcels, CAST(sum(sales) OVER () AS BIGINT) AS located
+    FROM pins JOIN positions USING (parcel_key) JOIN chosen USING (sale_key)
+    ORDER BY date_mutation DESC, parcel_key LIMIT ${limit}`;
+}
+
+export function toPins(rows: Row[]): { pins: Pin[]; parcels: number; located: number } {
+  return {
+    pins: rows.map((row) => ({
+      parcel: text(row.parcel_key), latitude: Number(row.latitude), longitude: Number(row.longitude), sales: Number(row.sales), kind: text(row.kind) as Kind,
+      price: decimal(row.price), day: text(row.day), sale: { sale_key: text(row.sale_key), insee_code: text(row.insee_code), day: text(row.day) },
+    })),
+    parcels: Number(rows[0]?.parcels ?? 0),
+    located: Number(rows[0]?.located ?? 0),
+  };
+}
+
+/** The pin of one sale of the page, when it has a position. */
+export function pinOfSale(sale: Sale): Pin | null {
+  if (sale.latitude === null || sale.longitude === null || !sale.parcelKey) return null;
+  return { parcel: sale.parcelKey, latitude: sale.latitude, longitude: sale.longitude, sales: 1, kind: saleKind(sale), price: sale.price, day: sale.date,
+    sale: { sale_key: sale.key, insee_code: sale.insee, day: sale.date } };
+}
+
+/** The pins of the sales of a page, one per parcel as `pinsSql` makes them: drawn while those of the whole selection are read. */
+export function pagePins(sales: Sale[]): Pin[] {
+  const byParcel = new Map<string, Pin>();
+  for (const sale of sales) {
+    const pin = pinOfSale(sale);
+    if (!pin) continue;
+    const known = byParcel.get(pin.parcel);
+    const latest = !known || (compare(pin.day, known.day) || compare(pin.sale.sale_key, known.sale.sale_key)) > 0 ? pin : known;
+    byParcel.set(pin.parcel, known ? { ...latest, sales: known.sales + 1, kind: known.kind === pin.kind ? pin.kind : "other" } : pin);
+  }
+  return [...byParcel.values()];
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EMPTY_FILTERS, addressCondition, buildConditions, filterCount, filterTags, plainText, sqlNumber, validateFilters, type Filters } from "../src/filters.ts";
+import { EMPTY_FILTERS, addressCondition, atAddressCondition, buildConditions, filterCount, filterTags, plainText, readAddress, sqlNumber, validateFilters, type Filters } from "../src/filters.ts";
 
 const filters = (part: Partial<Filters>): Filters => ({ ...EMPTY_FILTERS, ...part });
 const bordeaux = { place: { insee_code: "33063", kind: "commune" }, department: "33", year: "2024" };
@@ -57,15 +57,49 @@ test("conditions: whole country, every year, a section, a quote in a value", () 
 
 test("around an address, the distance replaces the commune and the text of the address", () => {
   const near = buildConditions(filters({ address: "66 Cours de l'Argonne", radius: "300" }), bordeaux, ["33063000BY0012"]);
-  assert.deepEqual(near.sale, ["code_departement = '33'", "EXTRACT(YEAR FROM date_mutation) = 2024"]);
+  // Not the commune of the address: those of the parcels around it, which are the only ones read.
+  assert.deepEqual(near.sale, ["code_departement = '33'", "insee_code IN ('33063')", "EXTRACT(YEAR FROM date_mutation) = 2024"]);
   assert.equal(near.row.length, 1);
-  assert.match(near.row[0], /IN \('33063000BY0012'\)$/);
-  assert.deepEqual(buildConditions(filters({ radius: "300" }), bordeaux, []).row, ["FALSE"], "no parcel around: no sale, not every sale");
+  assert.match(near.row[0], /IN \(SELECT unnest\(\['33063000BY0012'\]\)\)$/);
+  const border = buildConditions(filters({ radius: "300" }), bordeaux, ["33063000BY0012", "33522000AB0001", "33522000AB0002"]);
+  assert.equal(border.sale[1], "insee_code IN ('33063', '33522')", "the distance crosses the limit of the commune");
+  assert.match(border.row[0], /IN \(SELECT unnest\(\['33063000BY0012', '33522000AB0001', '33522000AB0002'\]\)\)$/);
+  const none = buildConditions(filters({ address: "66 Cours de l'Argonne", radius: "300" }), bordeaux, []);
+  assert.deepEqual(none.row, ["FALSE"], "no parcel around: no sale, not every sale, and not the street of the address instead");
+  assert.deepEqual(none.sale, near.sale.filter((condition) => !condition.startsWith("insee_code")), "and no commune to name");
   // Without positions for the year, the text of the address is used.
   const street = buildConditions(filters({ address: "66 Cours de l'Argonne", radius: "300" }), bordeaux, null, true);
   assert.match(street.row[0], /LIKE '%DE L ARGONNE%'/);
   assert.doesNotMatch(street.row[0], /no_voie/);
   assert.ok(street.sale.includes("insee_code = '33063'"), "the street is searched in the commune");
+});
+
+test("a typed address is read as DVF writes one: a number, a repeat, a street type and a name", () => {
+  assert.deepEqual(readAddress("66 Cours de l'Argonne"), { number: 66, readings: [{ repeat: "", types: ["CRS"], name: "DE L ARGONNE", full: "COURS DE L ARGONNE" }] });
+  assert.deepEqual(readAddress("12 bis avenue des Érables")?.readings, [{ repeat: "B", types: ["AV"], name: "DES ERABLES", full: "AVENUE DES ERABLES" }]);
+  assert.deepEqual(readAddress("12ter chemin du Moulin")?.readings, [{ repeat: "T", types: ["CHE", "CHEM"], name: "DU MOULIN", full: "CHEMIN DU MOULIN" }]);
+  assert.deepEqual(readAddress("12 QUATER passage St-Jean")?.readings, [{ repeat: "Q", types: ["PAS", "PASS"], name: "SAINT JEAN", full: "PASSAGE SAINT JEAN" }]);
+  assert.deepEqual(readAddress("3 rond-point du Gal Leclerc")?.readings, [{ repeat: "", types: ["RPT"], name: "DU GENERAL LECLERC", full: "ROND POINT DU GENERAL LECLERC" }]);
+  // No street word: the name alone, whatever the street type of the row.
+  assert.deepEqual(readAddress("5 La Croyère")?.readings, [{ repeat: "", types: null, name: "LA CROYERE", full: "LA CROYERE" }]);
+  assert.deepEqual(readAddress("5 Grande Rue")?.readings, [{ repeat: "", types: null, name: "GRANDE RUE", full: "GRANDE RUE" }], "a street word inside the name is not its type");
+  assert.deepEqual(readAddress("5 Cours")?.readings, [{ repeat: "", types: null, name: "COURS", full: "COURS" }], "a street word alone is a name");
+  // A single letter after the number: a repeat, or the start of the name.
+  assert.deepEqual(readAddress("12 L'Hermitage")?.readings, [{ repeat: "L", types: null, name: "HERMITAGE", full: "HERMITAGE" }, { repeat: "", types: null, name: "L HERMITAGE", full: "L HERMITAGE" }]);
+  assert.deepEqual(readAddress("12 B rue Pasteur")?.readings.map((reading) => [reading.repeat, reading.name]), [["B", "PASTEUR"], ["", "B RUE PASTEUR"]]);
+  assert.equal(readAddress("Cours de l'Argonne"), null);
+  assert.equal(readAddress("66"), null);
+  assert.equal(readAddress(""), null);
+});
+
+test("the condition of an address compares names only for the rows of its number, and takes nothing from the text as it is", () => {
+  const condition = atAddressCondition("66 Cours de l'Argonne", "33063");
+  assert.match(condition, /^\(CASE WHEN TRY_CAST\(no_voie AS INTEGER\) = 66 THEN \(insee_code = '33063' AND /);
+  assert.match(condition, / ELSE FALSE END\)$/);
+  assert.match(condition, /= 'DE L ARGONNE'/);
+  assert.doesNotMatch(condition, /LIKE/, "a name is not looked for inside another");
+  assert.doesNotMatch(atAddressCondition("66 rue '; DROP TABLE x --", "33'063"), /DROP TABLE x|33'063'/);
+  assert.match(atAddressCondition("66 rue X", "33063", ["33063000EC0058"]), /IN \(SELECT unnest\(\['33063000EC0058'\]\)\)\) ELSE FALSE END\)$/);
 });
 
 test("applied filters are written in plain French", () => {

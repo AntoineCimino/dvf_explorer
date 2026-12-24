@@ -93,6 +93,25 @@ export function readLink(search: string): LinkState {
   };
 }
 
+/**
+ * The year shown when none was chosen: every year for a place or a department. The newest one otherwise:
+ * every year of the indicators is a table of 455,000 lines read from 21 MB of files, and every year of the
+ * sales of the whole country is every published file. `years`: published years, newest first.
+ */
+export function defaultYear(years: string[], tab: Tab, hasPlace: boolean, department: string | null) {
+  const everyYear = hasPlace || (tab !== "kpis" && department !== null && department !== "all");
+  return everyYear ? "all" : years[0] ?? "all";
+}
+
+/**
+ * The year a link asks for, or null when it names none that is published. The address always names a year,
+ * so one that its page shows anyway was not chosen either: it does not follow the visitor to another page.
+ */
+export function chosenYear(link: LinkState, years: string[]) {
+  const named = link.year === "all" || (link.year !== null && years.includes(link.year)) ? link.year : null;
+  return named === defaultYear(years, link.tab, Boolean(link.place), link.department) ? null : named;
+}
+
 export type PageState = {
   filters: Filters;
   year: string;

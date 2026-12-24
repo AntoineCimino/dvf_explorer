@@ -60,27 +60,34 @@ link shared since the first version must show the same sales: parameters are nev
 
 ## What a page reads
 
-Measured on the published data of 2026-12-21 (13 years), first visit with an empty cache, as
-transferred:
+Measured on 2026-12-24 on a copy of the published files of Gironde (13 years), first visit with an
+empty cache, as transferred. "Before" is the version online since 2026-12-23.
 
-| Page | Total | Of which |
-| --- | --- | --- |
-| First screen | 5.9 MB | lists of places of the 2 most recent years 4.2 MB, indicators of the year shown 1.5 MB |
-| Link to a commune, sales of one year | 21.7 MB | search engine 8.5 MB, 3 lists of places 6.4 MB, sale file of the department and year 3.3 MB, indicators 1.7 MB, parcel positions 0.9 MB, map tiles 0.5 MB |
-| Link to an address, sales within 300 m | 17.2 MB | search engine 8.5 MB, 2 lists of places 4.2 MB, sale file 1.8 MB, indicators 1.5 MB, parcel positions 0.4 MB, map tiles 0.6 MB |
-| "Indicateurs" of a commune | 28.5 MB | indicators of the 13 years 21.8 MB, 3 lists of places 6.4 MB |
+| Page | Before | Now | Of which, now |
+| --- | --- | --- | --- |
+| First screen | 5.9 MB | 4.5 MB | lists of places of the 2 most recent years 4.2 MB |
+| Link to a commune, every year (the default) | 117.5 MB | 70.4 MB | 13 sale files 51.4 MB, search engine 8.5 MB, parcel positions 5.4 MB, 2 lists of places 4.2 MB, map tiles 0.6 MB |
+| Link to a commune, one year (2026) | 17.6 MB | 20.7 MB | search engine 8.5 MB, parcel positions 5.4 MB, 2 lists of places 4.2 MB, sale file 1.7 MB |
+| Link to an address, sales within 300 m, every year | 117.6 MB | 70.4 MB | as for a commune |
+| Link to an address, one year (2026) | 17.2 MB | 20.7 MB | as for a commune |
 
-The search engine is read with the first search, and the indicators of the other years only on
-the "Indicateurs" tab of a place. The eleven older lists of places (25.1 MB) are read in two
-cases: the place of a link is in none of the lists already read (an address with its position is
-taken from the link itself), or the visitor stops typing on a name that has fewer than eight
-suggestions there. They are needed: 2,012 communes of 35,060 had no sale in the two most recent
-years. A street or a numbered address is sent to the address service and does not read them.
+The page used to open on the most recent year; it opens on every year since DVF_EXPLORER-046, so
+the usual first visit to a place went from 17.6 to 70.4 MB. In exchange, the files of a department
+are read once and stay with the search engine: a change of year, filter or page then reads no sale
+file again. A search of one year reads the positions of every year, because a sale older than the
+first positions (July 2021) is placed by its parcel. The history of a parcel reads the missing
+years when a sale is opened, that of an address when the visitor asks for it. The search engine
+starts at the first character typed, and the indicators are read by the "Indicateurs" tab only.
 
-Until 2026-12-23, every link to a place read the 13 lists of places and the 13 indicator files,
-51 MB for these alone, against 8.1 MB now for a commune. Two changes of the exports would go
-further: one list of every place of every year (4.7 MB, against 29.2 MB for the thirteen yearly
-lists), and the trend of a commune without one national file per year.
+DVF_EXPLORER-049 is to show the first sales before every year is read, DVF_EXPLORER-041 to make the
+files lighter. The mount keeps at most 512 MB of site files: about nine departments read over every
+year.
+
+The eleven older lists of places (25.1 MB) are read in two cases: the place of a link is in none
+of the lists already read (an address with its position is taken from the link itself), or the
+visitor stops typing on a name that has fewer than eight suggestions there. The list of an older
+year is also read when that year is chosen. They are needed: 2,012 communes of 35,060 had no sale
+in the two most recent years. A street or a numbered address is sent to the address service.
 
 ## Relay network
 

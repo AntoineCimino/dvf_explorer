@@ -88,9 +88,25 @@ export function yearLabel(manifest: Manifest | null, year: number | string) {
   return half === "S1" ? `${year} (janvier à juin)` : half === "S2" ? `${year} (juillet à décembre)` : String(year);
 }
 
-/** "juillet 2021": since when parcels have a published position. Empty when none has. */
-export function positionsSince(manifest: Manifest | null) {
+/** "2021-07-01": first day of a published year, of which the first or the second half may be missing. */
+export const firstDay = (manifest: Manifest | null, year: number | string) => `${year}-${halfYear(manifest, year) === "S2" ? "07" : "01"}-01`;
+
+/** "2021-07-01": first day with a published position. Empty when no parcel has one. */
+export function firstPositionDay(manifest: Manifest | null) {
   const [first] = Object.keys(manifest?.geography ?? {}).sort();
   if (!first) return "";
-  return /S2$/i.test(manifest?.geography?.[first]?.period ?? "") ? `juillet ${first}` : `janvier ${first}`;
+  return `${first}-${/S2$/i.test(manifest?.geography?.[first]?.period ?? "") ? "07" : "01"}-01`;
+}
+
+/** "juillet 2021", from the first day of a half year. */
+const monthOf = (day: string) => day ? `${day.slice(5, 7) === "07" ? "juillet" : "janvier"} ${day.slice(0, 4)}` : "";
+
+/** "juillet 2021": since when parcels have a published position. Empty when none has. */
+export const positionsSince = (manifest: Manifest | null) => monthOf(firstPositionDay(manifest));
+
+/** "janvier 2014": the first month of the published sales, those of one department when it is named. Empty when no year is published. */
+export function salesSince(manifest: Manifest | null, department = "") {
+  const details = manifest?.departments[department]?.details;
+  const [first] = Object.keys(details && typeof details !== "string" ? details : manifest?.kpi_files ?? {}).sort();
+  return first ? monthOf(firstDay(manifest, first)) : "";
 }

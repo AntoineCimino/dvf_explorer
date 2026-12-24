@@ -81,6 +81,15 @@ Keyboard journeys were checked in a browser; an accessibility audit with tools a
 still to do (UI-009). Still open: the indicators give one median for all property types, and a
 search by distance stops at the department border. The items below keep their history.
 
+**Every sale on the map, and the history of an address (2026-12-24).** A place opens on every
+published year. The map holds one pin per parcel for every sale found, up to 30,000 parcels, and a
+sale is read when its pin is opened. A parcel does not move, so a sale older than the first
+positions (July 2021) is placed, and found by distance, when its parcel was sold again since. The
+detail of a sale lists the other sales of its parcel and, for the same lots or the same single
+building, how the price changed; a numbered address shows its own sales of every year; a selection
+shows its median price per square metre year by year and per type. No change of price is shown for
+an exchange, an expropriation, two sales of one day, a sale off plan or more than five lots.
+
 - **UI-001 — Result semantics and detail (implemented):** define a result as a source row and
   clearly explain when one mutation spans multiple properties or parcels.
 - **UI-002 — National search (partially implemented):** search every published

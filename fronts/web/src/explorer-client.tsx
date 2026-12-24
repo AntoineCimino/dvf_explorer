@@ -1,28 +1,29 @@
 /** The page: what is shown, the search behind it, and the address that describes both. */
+import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import duckdbModule from "@duckdb/duckdb-wasm/dist/duckdb-eh.wasm?url";
-import duckdbWorker from "@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js?url";
 import { defaultColumns, storeColumns, storedColumns } from "./columns.ts";
 import { departmentName, departmentOfCommune, departmentOption, sortedDepartments } from "./departments.ts";
+import { engineWith, getDatabase, holdsFiles, loadFiles, warmEngine } from "./engine.ts";
 import { FilterBar, FilterSheet, FilterTags } from "./filters-panel.tsx";
-import { DEFAULT_RADIUS, EMPTY_FILTERS, buildConditions, filterCount, isDate, quoteSql, validateFilters, type Filters } from "./filters.ts";
-import { count, day, distance, plural } from "./format.ts";
+import { DEFAULT_RADIUS, EMPTY_FILTERS, atAddressCondition, buildConditions, filterCount, isDate, quoteSql, readAddress, validateFilters, type Filters } from "./filters.ts";
+import { count, distance, plural } from "./format.ts";
+import { lotsOn, mainParcel } from "./history.ts";
 import { Icon } from "./icons.tsx";
 import { Indicators } from "./indicators.tsx";
 import { Method } from "./method.tsx";
 import { matchPlaces, namesAnAddress } from "./places.ts";
-import { NOT_PUBLISHED, fetchJson, positionsSince, publishedPeriod, yearLabel, type ExportData, type Kpi, type Manifest, type Place } from "./published.ts";
+import { NOT_PUBLISHED, fetchJson, firstDay, firstPositionDay, positionsSince, publishedPeriod, salesSince, yearLabel, type ExportData, type Kpi, type Manifest, type Place } from "./published.ts";
 import { Empty, ListSkeleton, SelectionFigures, SortSelect, ViewSwitch } from "./results.tsx";
-import { SaleMap } from "./sale-map.tsx";
-import { ColumnPicker, Pager, SaleDetail, SaleList, SaleTable } from "./sale-views.tsx";
+import { SaleMap, type MapSales } from "./sale-map.tsx";
+import { AddressSales, ColumnPicker, Pager, ParcelSales, SaleDetail, SaleList, SaleTable, SaleWaiting, type SaleHistory } from "./sale-views.tsx";
 import {
-  SALE_FIELD_LABELS, figuresSql, groupSales, linkedSaleSql, metresBetween, nearParcelsSql, pageRowsSql, pageSql, placeName, postcode, rowsSql, toFigures,
-  type Conditions, type KindFigures, type PageKey, type Row, type Sale, type Sort,
+  SALE_FIELD_LABELS, addressSalesSql, figuresSql, groupSales, linkedSaleSql, metresBetween, nearParcelsSql, pagePins, pageRowsSql, pageSql, parcelSalesSql, pinsSql, placeName, postcode, rowsSql,
+  toFigures, toPins, toYearly, yearlyFiguresSql, type Conditions, type KindFigures, type PageKey, type Pin, type Row, type Sale, type Sort, type YearFigures,
 } from "./sales.ts";
 import { SearchBox, type Suggestion } from "./search-box.tsx";
 import { chooseTheme, deviceTheme, storedTheme, type Theme } from "./theme.ts";
 import { Boundary, ErrorNote, Note, Select, Sheet, useWide } from "./ui.tsx";
-import { readLink, writeLink, type LinkedPlace, type ResultsView, type Tab } from "./url-state.ts";
+import { chosenYear, defaultYear, readLink, writeLink, type LinkedPlace, type ResultsView, type Tab } from "./url-state.ts";
 import { namedCommunes, namedPlaces, neededYears, RECENT_YEARS } from "./year-files.ts";
 
 const BASE = import.meta.env.BASE_URL;
@@ -41,14 +42,42 @@ type Search = {
   year: string; // The year and the place searched: the title and the file name of the results must not follow a choice still being read.
   file: string;
   department: string; // The only department read, or "all".
+  files: string[]; // The published files the engine holds for one department; none for the whole country, read at their address.
   source: string;
-  geography: string;
+  geography: string; // The positions of the parcels: for one department, those of every year.
+  // Every published file of the department, and its sales of every year as one table: the history of a parcel or of an
+  // address is not cut by the search. Read only when it is asked for. None for the whole country.
+  every: { files: string[]; source: string } | null;
+  // A numbered address searched by distance: its own sales are listed above those around it.
+  at: { address: string; insee: string; latitude: number; longitude: number } | null;
+  years: string[]; // The published years the search covers, the oldest first.
   conditions: Conditions;
   narrow: boolean; // One department or less: the figures of the whole selection are computed.
   marketOnly: boolean; // No nature was chosen: exchanges and expropriations stay out of the medians.
-  near: { radius: number; since: string } | null; // Sales found by distance; `since`: first day with positions, when it cuts the period.
-  street: boolean; // A distance was asked for a period without positions: the street was searched.
+  near: { radius: number } | null; // Sales found by distance, from the positions of every year.
+  street: boolean; // A distance was asked where no parcel has a position: the street was searched.
+  early: boolean; // Some days searched come before the first published position.
 };
+
+/** The engine for the queries that follow a search (figures, pins, one sale, the file to download), with its files. */
+const engineOf = (search: Search) => search.narrow ? engineWith(search.department, search.files) : getDatabase();
+
+/** Files the engine holds, as one table. */
+const readFiles = (names: string[]) => names.length ? `read_parquet([${names.map((name) => `'${quoteSql(name)}'`).join(",")}], union_by_name=true)` : "";
+/** The history of a place is read whatever the search. */
+const NO_CONDITIONS: Conditions = { sale: [], row: [], totals: [] };
+/** A sale key, as the page writes it in a link since sales are grouped. The keys of older links are twice as long. */
+const isSaleKey = (value: string) => /^[0-9a-f]{32}$/.test(value);
+/** Metres around the point of an address where its sales are looked for when DVF writes its street another way. */
+const ADDRESS_RADIUS = 100;
+
+/** The sales named by a query of keys, read whatever the search, with their number before the limit of that query. */
+async function readHistory(connection: AsyncDuckDBConnection, source: string, geography: string, keysSql: string) {
+  const keys = (await connection.query(keysSql)).toArray().map((row) => row.toJSON() as PageKey);
+  if (!keys.length) return { sales: [], total: 0 };
+  const rows = await connection.query(pageRowsSql(source, geography, NO_CONDITIONS, keys));
+  return { sales: groupSales(rows.toArray().map(toRow), keys.map((key) => key.sale_key)), total: Number(keys[0].total) };
+}
 
 type Located = Place & { latitude: number; longitude: number };
 /** What a commune or a section is, whatever the year that names it. */
@@ -73,30 +102,6 @@ function placeOfLink(wanted: LinkedPlace, manifest: Manifest | null): Place | un
 const hasPoint = (place: Place | null): place is Located => place?.latitude !== undefined && place.longitude !== undefined;
 /** A numbered address found by the address service: its sales can be searched by distance. */
 const isLocated = (place: Place | null): place is Located => hasPoint(place) && /^\d/.test(place.address ?? "");
-
-let databasePromise: Promise<import("@duckdb/duckdb-wasm").AsyncDuckDB> | null = null;
-
-async function getDatabase() {
-  if (!databasePromise) {
-    databasePromise = (async () => {
-      const duckdb = await import("@duckdb/duckdb-wasm");
-      // Served by this site: no third party can change the code that runs here.
-      const worker = new Worker(duckdbWorker);
-      const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
-      await database.instantiate(new URL(duckdbModule, window.location.origin).toString());
-      // Decimals would otherwise arrive as text and prices would be shown as missing.
-      await database.open({ query: { castDecimalToDouble: true } });
-      const connection = await database.connect();
-      await connection.query(`SET custom_extension_repository = '${new URL(`${BASE}duckdb`, window.location.origin)}'`);
-      await connection.close();
-      return database;
-    })().catch((error) => {
-      databasePromise = null;
-      throw error;
-    });
-  }
-  return databasePromise;
-}
 
 /** DuckDB returns dates as milliseconds; the page and the CSV use YYYY-MM-DD. */
 function toRow(row: { toJSON: () => unknown }): Row {
@@ -124,7 +129,7 @@ export default function ExplorerClient() {
   const [place, setPlace] = useState<Place | null>(null);
   const [placeRestoreMessage, setPlaceRestoreMessage] = useState("");
   const [placeRestorePending, setPlaceRestorePending] = useState(false);
-  const [year, setYear] = useState("");
+  const [chosen, setChosen] = useState<string | null>(null); // The year chosen in the list or named by the link. None: the one its page shows by default.
   const [department, setDepartment] = useState("all");
   // Read at once, so that a link to the sales never shows the first screen for an instant.
   const [tab, setTab] = useState<Tab>(() => readLink(window.location.search).tab);
@@ -135,6 +140,14 @@ export default function ExplorerClient() {
   const [sales, setSales] = useState<Sale[]>([]);
   const [search, setSearch] = useState<Search | null>(null);
   const [figures, setFigures] = useState<{ key: string; rows: KindFigures[] | null } | null>(null);
+  const [yearly, setYearly] = useState<{ key: string; rows: YearFigures[] } | null>(null);
+  const [parcelSales, setParcelSales] = useState<{ key: string; history: SaleHistory } | null>(null); // The other sales of the parcel of the open sale.
+  const [parcelTurn, setParcelTurn] = useState(0); // Changes with "Réessayer".
+  const [addressSales, setAddressSales] = useState<{ key: string; history: SaleHistory } | null>(null); // The sales at the searched address, every year.
+  const [addressAsked, setAddressAsked] = useState<{ key: string; turn: number } | null>(null); // The visitor asked for them: "Afficher", "Réessayer".
+  const [heldTurn, setHeldTurn] = useState(0); // Changes when the page has read more files of the department.
+  const [pins, setPins] = useState<{ key: string; found: ReturnType<typeof toPins> | null } | null>(null);
+  const [reading, setReading] = useState<{ done: number; total: number } | null>(null); // The files of a department, while they are read.
   const [columns, setColumns] = useState<string[] | null>(null); // null: default columns
   const [hasSearched, setHasSearched] = useState(false);
   const [searchRevision, setSearchRevision] = useState(0);
@@ -142,6 +155,7 @@ export default function ExplorerClient() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [methodOpen, setMethodOpen] = useState(false);
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
+  const [pinRead, setPinRead] = useState<{ pin: Pin; failed: boolean } | null>(null); // The sale of a pin, while it is read.
   const [saleRestoreMessage, setSaleRestoreMessage] = useState("");
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
@@ -156,11 +170,16 @@ export default function ExplorerClient() {
   const popNavigationRef = useRef(true); // The next address change replaces the history entry, as on arrival.
   const requestRef = useRef(0); // Only the last request may change the page.
   const geocodeRef = useRef(0); // Only the last answer of the address service is used.
+  const pinRef = useRef(0); // Only the last pin opened may show its sale.
+  const opened = useRef<{ key: string; sales: Map<string, Sale> }>({ key: "", sales: new Map() }); // The sales read from a pin, for the search shown.
   const restoredQueryRan = useRef(false);
   const listScroll = useRef<number | null>(null); // Where the list was when a sale covered it.
   const saleWasOpen = useRef(false);
+  const panelWasOpen = useRef(false);
   const shown = useRef<{ link: string; sales: Sale[]; years: string[] }>({ link: "", sales: [], years: [] });
   const availableYears = useMemo(() => Object.keys(manifest?.kpi_files ?? {}).sort((a, b) => Number(b) - Number(a)), [manifest]);
+  // Without a chosen year, the one that suits what is shown: it follows the place and the tab. Empty until both the link and the published years are read.
+  const year = manifest && urlHydrated ? chosen ?? defaultYear(availableYears, tab, Boolean(place) || placeRestorePending, place?.department ?? department) : "";
   const kpis = useMemo<ExportData>(() => {
     const bundles = Object.keys(kpisByYear).sort((a, b) => Number(b) - Number(a)).map((item) => kpisByYear[item]);
     return {
@@ -179,14 +198,15 @@ export default function ExplorerClient() {
   const everyPlaceLoaded = availableYears.every((item) => placesByYear[item]);
   const recentPlacesLoaded = Boolean(yearFilesError) || loadState === "error" || loadState === "empty"
     || (availableYears.length > 0 && availableYears.slice(0, RECENT_YEARS).every((item) => placesByYear[item]));
-  const cancelRequest = useCallback(() => { requestRef.current += 1; setQuerying(false); }, []);
+  const cancelRequest = useCallback(() => { requestRef.current += 1; setQuerying(false); setReading(null); }, []);
+  const cancelPin = useCallback(() => { pinRef.current += 1; setPinRead(null); }, []);
 
   /* ---------- The page address ---------- */
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const link = readLink(window.location.search);
-      if (link.year) setYear(link.year);
+      if (link.searched || link.place) warmEngine(); // Sales will be searched: the engine starts while the published files are read.
       setPlaceRestorePending(Boolean(link.place));
       if (link.department) setDepartment(link.department);
       setTab(link.tab);
@@ -223,10 +243,12 @@ export default function ExplorerClient() {
     const restore = () => {
       popNavigationRef.current = true;
       cancelRequest();
+      cancelPin();
       const params = new URLSearchParams(window.location.search);
       const wantedSale = params.get("sale");
       params.delete("sale");
-      const openSale = wantedSale ? shown.current.sales.find((sale) => sale.key === wantedSale) : undefined;
+      // A sale opened from its pin is not in the list: it is kept apart, for the search shown.
+      const openSale = wantedSale ? shown.current.sales.find((sale) => sale.key === wantedSale) ?? opened.current.sales.get(wantedSale) : undefined;
       if (params.toString() === shown.current.link && shown.current.sales.length && (!wantedSale || openSale)) {
         // Only the open sale differs: the list stays as it is.
         setSelectedSale(openSale ?? null);
@@ -244,8 +266,7 @@ export default function ExplorerClient() {
       setFilters(link.filters);
       setAppliedFilters(link.filters);
       setFilterProblem("");
-      // The first screen has no parameter: it shows the newest year, not every year.
-      setYear(link.year === "all" || (link.year && years.includes(link.year)) ? link.year : years[0] ?? "all");
+      setChosen(chosenYear(link, years));
       setDepartment(link.department ?? "all");
       setTab(link.tab);
       if (link.view) setResultsView(link.view);
@@ -269,7 +290,7 @@ export default function ExplorerClient() {
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, [cancelRequest]);
+  }, [cancelPin, cancelRequest]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -319,9 +340,8 @@ export default function ExplorerClient() {
         const nextManifest = await fetchJson<Manifest>(`${DATA}/manifest.json`);
         if (cancelled) return;
         const published = Object.keys(nextManifest.kpi_files ?? {}).sort((a, b) => Number(b) - Number(a));
-        const urlYear = new URLSearchParams(window.location.search).get("year");
         setManifest(nextManifest);
-        setYear(urlYear === "all" || published.includes(urlYear ?? "") ? urlYear! : published[0] ?? "all");
+        setChosen(chosenYear(readLink(window.location.search), published));
         setLoadState("ready");
       } catch (error) {
         if (cancelled) return;
@@ -370,8 +390,8 @@ export default function ExplorerClient() {
   const everyPlaceNeeded = (typing && pausedQuery === query && !namesAnAddress(query) && matches.length < 8) || (placeRestorePending && recentPlacesLoaded && !place && !linkedPlaceKnown);
   useEffect(() => {
     if (!manifest || !year) return;
-    // The trend of a place is on the indicators tab: its other years are read when that tab is shown, not with the sales.
-    const needs = neededYears({ years: availableYears, year, hasPlace: Boolean(place) && tab === "kpis", everyPlace: everyPlaceNeeded });
+    // The indicators are read when their tab is shown, not with the sales: they weigh more than the sales of a commune.
+    const needs = neededYears({ years: availableYears, year, indicators: tab === "kpis", hasPlace: Boolean(place), everyPlace: everyPlaceNeeded });
     const read = async <T,>(path: string | undefined, save: (value: T) => void) => {
       if (!path || requestedFiles.current.has(path)) return;
       requestedFiles.current.add(path);
@@ -408,12 +428,14 @@ export default function ExplorerClient() {
       window.history.replaceState(null, "", url);
       setSelectedSale(null);
     }
+    cancelPin();
     restoredQueryRan.current = true;
     setHasSearched(true);
     const scopedDepartment = place?.department ?? department;
     const selectedDepartments = scopedDepartment === "all"
       ? Object.keys(manifest.departments)
       : [scopedDepartment];
+    const narrow = selectedDepartments.length === 1;
     const sources = selectedDepartments.flatMap((code) => {
       const details = manifest.departments[code]?.details;
       return typeof details === "string" ? [details] : year === "all"
@@ -421,12 +443,21 @@ export default function ExplorerClient() {
         : [details?.[year]].filter((item): item is string => Boolean(item));
     });
     const selectedYears = year === "all" ? Object.keys(manifest.snapshots ?? {}) : [year];
-    const geographySources = [...new Set(selectedYears.flatMap((sourceYear) =>
+    const positionFiles = (years: string[]) => [...new Set(years.flatMap((sourceYear) =>
       selectedDepartments.flatMap((code) => {
         const path = manifest.geography?.[sourceYear]?.details?.[code];
         return path ? [path] : [];
       }),
     ))];
+    const geographySources = positionFiles(selectedYears);
+    // A parcel does not move from one year to the next: the sales of one department are placed with the positions of every year.
+    const everyPosition = narrow ? positionFiles(Object.keys(manifest.geography ?? {})) : geographySources;
+    // Every year of the department: read for the history of a parcel or of an address, not for the search.
+    const published = narrow ? manifest.departments[scopedDepartment]?.details : undefined;
+    const everySale = !published ? [] : typeof published === "string" ? [published] : Object.values(published);
+    const everyFile = [...new Set([...sources, ...everyPosition, ...everySale])];
+    const coveredYears = (year !== "all" ? [year] : published && typeof published !== "string" ? Object.keys(published) : availableYears)
+      .filter((item) => !(isDate(nextFilters.from) && item < nextFilters.from.slice(0, 4)) && !(isDate(nextFilters.to) && item > nextFilters.to.slice(0, 4))).sort();
     if (!sources.length) {
       cancelRequest();
       setSales([]);
@@ -440,44 +471,56 @@ export default function ExplorerClient() {
     const outdated = () => request !== requestRef.current;
     setQuerying(true);
     setDuckError("");
+    setReading(null);
     try {
-      const duckdb = await import("@duckdb/duckdb-wasm");
-      const database = await getDatabase();
+      let database: Awaited<ReturnType<typeof getDatabase>>;
+      let fileNames = sources;
+      let positionNames = everyPosition;
+      if (narrow) {
+        // One department: its files are read once, several at a time, and stay with the engine for the next searches.
+        let travelling = true;
+        try {
+          [database] = await Promise.all([getDatabase(), loadFiles(scopedDepartment, [...sources, ...everyPosition],
+            (done, total) => { if (travelling && !outdated()) setReading({ done, total }); })]);
+        } finally { travelling = false; }
+        if (outdated()) return;
+        setReading(null);
+      } else {
+        // The whole country: too many files to keep, the engine reads them at their address for each query.
+        const duckdb = await import("@duckdb/duckdb-wasm");
+        const engine = await getDatabase();
+        database = engine;
+        const register = (name: string, path: string) => engine.registerFileURL(name, new URL(`${DATA}/${path}`, window.location.origin).toString(), duckdb.DuckDBDataProtocol.HTTP, false);
+        fileNames = sources.map((source, index) => `dvf-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
+        positionNames = geographySources.map((source, index) => `dvf-geo-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
+        await Promise.all([...sources.map((source, index) => register(fileNames[index], source)), ...geographySources.map((source, index) => register(positionNames[index], source))]);
+      }
       const connection = await database.connect();
       try {
-        const fileNames = sources.map((source, index) => `dvf-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
-        await Promise.all(sources.map((source, index) => {
-          const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
-          return database.registerFileURL(fileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
-        }));
-        const geographyFileNames = geographySources.map((source, index) => `dvf-geo-${year}-${index}-${source.split("/").at(-1) ?? "data"}`);
-        await Promise.all(geographySources.map((source, index) => {
-          const url = new URL(`${DATA}/${source}`, window.location.origin).toString();
-          return database.registerFileURL(geographyFileNames[index], url, duckdb.DuckDBDataProtocol.HTTP, false);
-        }));
-        const readFiles = (names: string[]) => `read_parquet([${names.map((name) => `'${quoteSql(name)}'`).join(",")}], union_by_name=true)`;
         const source = readFiles(fileNames);
-        const geography = geographyFileNames.length ? readFiles(geographyFileNames) : "";
+        const geography = readFiles(positionNames);
+        const firstYear = year === "all" ? availableYears.at(-1) ?? "" : year;
 
-        // Around a located address, the sales are those of the parcels within the distance.
+        // Around a located address, the sales are those of the parcels within the distance. Their positions are those of
+        // every year: a sale older than the first positions is found once its parcel has been sold again.
         const radius = isLocated(place) ? Number(nextFilters.radius) : 0;
         let nearParcels: string[] | null = null;
-        let near: Search["near"] = null;
         if (radius > 0 && isLocated(place) && geography) {
           const parcels = await connection.query(nearParcelsSql(geography, place.latitude, place.longitude, radius));
           nearParcels = parcels.toArray().map((row) => String((row.toJSON() as Row).parcel_key));
-          // Positions start in the middle of a year: before that day, a sale cannot be found by distance.
-          const [first] = (await connection.query(`SELECT CAST(min(date_mutation) AS VARCHAR) AS first FROM ${geography}`)).toArray()
-            .map((row) => String((row.toJSON() as Row).first ?? ""));
-          const firstYear = year === "all" ? availableYears.at(-1) ?? "" : year;
-          near = { radius, since: isDate(first) && first > `${firstYear}-01-31` ? first : "" };
         }
+        const near: Search["near"] = nearParcels ? { radius } : null;
         const street = radius > 0 && !nearParcels;
         const conditions = buildConditions(nextFilters, { place, department: scopedDepartment, year }, nearParcels, street);
-        if (near?.since) conditions.sale.push(`date_mutation >= DATE '${near.since}'`);
+        // The first day searched: that of the first year, or a later one asked by a filter.
+        const firstSearched = [firstDay(manifest, firstYear), isDate(nextFilters.from) ? nextFilters.from : ""].sort().at(-1) ?? "";
         const nextSearch: Search = {
           key: JSON.stringify([fileNames, conditions]), year, file: `dvf-${place?.insee_code ?? scopedDepartment}-${year}.csv`, department: scopedDepartment,
-          source, geography, conditions, narrow: selectedDepartments.length === 1, marketOnly: !nextFilters.mutation, near, street,
+          files: narrow ? [...sources, ...everyPosition] : [], source, geography, every: narrow ? { files: everyFile, source: readFiles(everySale) } : null,
+          at: narrow && radius > 0 && isLocated(place) && readAddress(place.address ?? "")
+            ? { address: place.address ?? "", insee: place.insee_code, latitude: place.latitude, longitude: place.longitude } : null,
+          years: narrow ? coveredYears : [],
+          conditions, narrow, marketOnly: !nextFilters.mutation, near, street, early: firstSearched < firstPositionDay(manifest),
         };
 
         const load = async (keys: PageKey[]) => {
@@ -502,25 +545,51 @@ export default function ExplorerClient() {
           ? nextSales.find((sale) => sale.key === wantedSale
             || sale.rows.some((row) => row.source_row_key === wantedSale || row.mutation_key === wantedSale))
           : undefined;
-        if (wantedSale && !restoredSale && sources.length <= 12) {
-          // Pages used to count source rows, so an older link can point to another page.
-          const linked = await connection.query(linkedSaleSql(source, conditions, wantedSale));
-          const [sale] = await load(linked.toArray().map((row) => row.toJSON() as PageKey));
+        if (wantedSale && !restoredSale && narrow) {
+          // Not on this page: a sale opened from its pin, or an older link, whose pages counted source rows.
+          const find = async (older: boolean) => (await connection.query(linkedSaleSql(source, conditions, wantedSale, older))).toArray().map((row) => row.toJSON() as PageKey);
+          let linked = await find(false);
+          // Links shared before sales were grouped name one published row: every row is then compared, which is slow.
+          // Their keys are twice as long as the key of a sale, which is not looked for that way.
+          if (!linked.length && !isSaleKey(wantedSale)) linked = await find(true);
+          const [sale] = await load(linked);
           restoredSale = sale;
           if (sale) nextSales.unshift(sale);
+        }
+        // A sale opened from the history of a parcel or of an address may be of another year, or outside the filters: it is
+        // looked for in every year of its department, whatever the search, and opens over the list without joining it.
+        let outside: Sale | undefined;
+        let unread = false;
+        if (outdated()) return; // Before any other reading: it would take the engine back from the department chosen since.
+        if (wantedSale && !restoredSale && narrow && isSaleKey(wantedSale)) {
+          try {
+            await loadFiles(scopedDepartment, everyFile, (done, total) => { if (!outdated()) setReading({ done, total }); });
+            if (outdated()) return;
+            const everywhere = readFiles(everySale);
+            [outside] = (await readHistory(connection, everywhere, geography, linkedSaleSql(everywhere, NO_CONDITIONS, wantedSale))).sales;
+          } catch (error) {
+            if (outdated()) return;
+            console.error(error);
+            unread = true; // The list is read: it is shown without that sale.
+          }
+          if (outdated()) return;
+          setReading(null);
         }
         if (outdated()) return;
         // A correction by the page (an older sale key, a page past the end) replaces the history entry:
         // added to it, "back" would return to the address that gets corrected again.
         if ((restoredSale && restoredSale.key !== wantedSale) || shownPage !== nextPage) popNavigationRef.current = true;
+        if (opened.current.key !== nextSearch.key) opened.current = { key: nextSearch.key, sales: new Map() };
+        if (outside) opened.current.sales.set(outside.key, outside);
         setSearch(nextSearch);
         setResultCount(records.length ? Number(records[0].total) : 0);
         setSales(nextSales);
         setPage(shownPage);
-        setSelectedSale(restoredSale ?? null);
-        setSaleRestoreMessage(wantedSale && !restoredSale
-          ? sources.length > 12
+        setSelectedSale(restoredSale ?? outside ?? null);
+        setSaleRestoreMessage(wantedSale && !restoredSale && !outside
+          ? !narrow
             ? "La vente liée n’est pas sur cette page, et la zone est trop large pour la rechercher. Choisissez son département ou sa commune."
+            : unread ? "La vente liée n’a pas pu être lue. Rechargez la page pour réessayer."
             : "La vente liée n’est pas dans cette sélection. Modifiez les filtres, ou oubliez ce lien."
           : "");
       } finally {
@@ -534,17 +603,19 @@ export default function ExplorerClient() {
         setSearch(null);
         setResultCount(null);
         setSelectedSale(null);
+        setReading(null);
         setDuckError(SEARCH_FAILED);
       }
     } finally {
       if (!outdated()) setQuerying(false);
     }
-  }, [availableYears, cancelRequest, department, manifest, pageSize, place, sort, year]);
+  }, [availableYears, cancelPin, cancelRequest, department, manifest, pageSize, place, sort, year]);
 
   // Runs the search described by the page address: on arrival, after back or forward, and when a choice
   // (a place, a year) must first reach the state.
   useEffect(() => {
-    if (!hasSearched || !urlHydrated || !manifest || restoredQueryRan.current) return;
+    // Under "Indicateurs", the sales wait for their tab: their year may be another one, and their files are heavy.
+    if (!hasSearched || !urlHydrated || !manifest || restoredQueryRan.current || tab === "kpis") return;
     const requestedPlace = new URLSearchParams(window.location.search).get("place");
     if (requestedPlace && !place) return;
     const timer = window.setTimeout(() => {
@@ -552,7 +623,7 @@ export default function ExplorerClient() {
       void runDetailsQuery(page, appliedFilters, sort, pageSize, true);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [appliedFilters, hasSearched, manifest, page, pageSize, place, runDetailsQuery, searchRevision, sort, urlHydrated]);
+  }, [appliedFilters, hasSearched, manifest, page, pageSize, place, runDetailsQuery, searchRevision, sort, tab, urlHydrated]);
   const requestSearch = () => { restoredQueryRan.current = false; setHasSearched(true); setSearchRevision((value) => value + 1); };
 
   // Figures describe the whole selection, not the page: they are computed once per search, after the page shows.
@@ -563,11 +634,19 @@ export default function ExplorerClient() {
     const { key, source, conditions, marketOnly } = search;
     (async () => {
       try {
-        const database = await getDatabase();
+        const database = await engineOf(search);
         const connection = await database.connect();
         try {
           const rows = await connection.query(figuresSql(source, conditions, marketOnly));
           if (!cancelled) setFigures({ key, rows: toFigures(rows.toArray().map((row) => row.toJSON() as Row)) });
+          // Year by year, after the figures, which are not kept waiting. Without them, the figures stay.
+          if (search.years.length > 1) try {
+            const years = await connection.query(yearlyFiguresSql(source, conditions, marketOnly));
+            if (!cancelled) setYearly({ key, rows: toYearly(years.toArray().map((row) => row.toJSON() as Row)) });
+          } catch (error) {
+            console.error(error);
+            if (!cancelled) setYearly({ key, rows: [] });
+          }
         } finally { await connection.close(); }
       } catch (error) {
         console.error(error);
@@ -577,6 +656,106 @@ export default function ExplorerClient() {
     return () => { cancelled = true; };
     // `search` changes with every page; its key does not.
   }, [figuresKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The map shows every sale of the selection, not the page: one pin per parcel, read once per search, after the page shows.
+  const pinsKey = search?.narrow && search.geography ? search.key : "";
+  useEffect(() => {
+    if (!search || !pinsKey) return;
+    let cancelled = false;
+    const { key, source, geography, conditions } = search;
+    (async () => {
+      try {
+        const database = await engineOf(search);
+        const connection = await database.connect();
+        try {
+          const rows = await connection.query(pinsSql(source, geography, conditions));
+          if (!cancelled) setPins({ key, found: toPins(rows.toArray().map((row) => row.toJSON() as Row)) });
+        } finally { await connection.close(); }
+      } catch (error) {
+        console.error(error);
+        if (!cancelled) setPins({ key, found: null }); // The map keeps the pins of the page.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [pinsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ---------- The history of a parcel and of an address ---------- */
+
+  // The other sales of the parcel of the open sale, over every year and whatever the search. The visitor opened a sale:
+  // the years the search did not read are read now, and the page says so.
+  const openParcel = selectedSale ? mainParcel(selectedSale) : null;
+  const parcelRead = selectedSale && openParcel && search?.every ? `${search.department}:${selectedSale.key}` : "";
+  useEffect(() => {
+    if (!selectedSale || !openParcel || !search?.every || !parcelRead) return;
+    let cancelled = false;
+    const { department: code, geography, every } = search;
+    const show = (history: SaleHistory) => { if (!cancelled) setParcelSales({ key: parcelRead, history }); };
+    const wasHeld = holdsFiles(code, every.files);
+    show({ state: "reading", files: null });
+    (async () => {
+      try {
+        const database = await engineWith(code, every.files, (done, total) => show({ state: "reading", files: { done, total } }));
+        const connection = await database.connect();
+        try {
+          const keys = parcelSalesSql(every.source, openParcel, lotsOn(selectedSale, openParcel), selectedSale.key);
+          show({ state: "ready", ...await readHistory(connection, every.source, geography, keys) });
+        } finally { await connection.close(); }
+        // Every year is now held: the sales of the searched address can be shown without reading anything.
+        if (!wasHeld && !cancelled) setHeldTurn((turn) => turn + 1);
+      } catch (error) {
+        console.error(error);
+        show({ state: "failed" });
+      }
+    })();
+    return () => { cancelled = true; };
+    // The sale and the department say it all: `search` changes with every page.
+  }, [parcelRead, parcelTurn]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The sales at the searched address itself, over every year and whatever the filters. Read after the list shows, and
+  // once per address: neither the year nor the filters change them.
+  const soldSince = salesSince(manifest, search?.department); // "janvier 2014": how far back these histories go.
+  const at = search?.every ? search.at : null;
+  const addressRead = search && at ? JSON.stringify([search.department, at]) : "";
+  const addressTurn = addressAsked?.key === addressRead ? addressAsked.turn : 0;
+  const addressKnown = useRef({ key: "", state: "" }); // What the block shows, for the effect below, which must not run again each time it changes.
+  const searchKey = search?.key ?? "";
+  useEffect(() => {
+    const known = addressKnown.current.key === addressRead ? addressKnown.current.state : "";
+    if (!search?.every || !at || !addressRead || known === "ready") return;
+    let cancelled = false;
+    const show = (history: SaleHistory) => {
+      if (cancelled) return;
+      addressKnown.current = { key: addressRead, state: history.state };
+      setAddressSales({ key: addressRead, history });
+    };
+    const { department: code, geography, every } = search;
+    if (!addressTurn && !holdsFiles(code, every.files)) {
+      // The other years weigh tens of megabytes: they are not read for sales the visitor did not ask for.
+      if (known !== "unread") show({ state: "unread" });
+      return;
+    }
+    show({ state: "reading", files: null });
+    (async () => {
+      try {
+        const database = await engineWith(code, every.files, (done, total) => show({ state: "reading", files: { done, total } }));
+        const connection = await database.connect();
+        try {
+          // The parcels around the point of the address: where its number is looked for when DVF writes the street another way.
+          const around = geography ? (await connection.query(nearParcelsSql(geography, at.latitude, at.longitude, ADDRESS_RADIUS))).toArray()
+            .map((row) => String((row.toJSON() as Row).parcel_key)) : [];
+          const found = await readHistory(connection, every.source, geography, addressSalesSql(every.source, atAddressCondition(at.address, at.insee, around)));
+          if (cancelled) return;
+          show({ state: "ready", ...found });
+          setAddressAsked(null); // Asked once: another address, later, is not read without being asked.
+        } finally { await connection.close(); }
+      } catch (error) {
+        console.error(error);
+        show({ state: "failed" });
+      }
+    })();
+    return () => { cancelled = true; };
+    // Looked at again after each search and each reading: the engine may now hold every year.
+  }, [addressRead, addressTurn, heldTurn, searchKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ---------- Places ---------- */
 
@@ -644,6 +823,8 @@ export default function ExplorerClient() {
   /** A commune, a section or an address: its sales open and the search runs. `open`: "kpis" shows its indicators instead. */
   function choosePlace(next: Place, open: "details" | "kpis" = "details") {
     cancelRequest();
+    cancelPin();
+    if (open === "details") warmEngine();
     geocodeRef.current += 1;
     const url = new URL(window.location.href);
     url.searchParams.delete("sale");
@@ -673,6 +854,7 @@ export default function ExplorerClient() {
 
   function clearPlace() {
     cancelRequest();
+    cancelPin();
     geocodeRef.current += 1;
     const selectedAddress = place?.address;
     // The place stays in the history entry being left, so that "back" finds it again. The address of the
@@ -701,18 +883,19 @@ export default function ExplorerClient() {
     setAppliedFilters(unscoped);
   }
 
-  /** The first screen: no place, no filter, the newest year. */
+  /** The first screen: no place, no filter, no chosen year. */
   function goHome() {
     clearPlace();
     setFilters(EMPTY_FILTERS);
     setAppliedFilters(EMPTY_FILTERS);
     setFilterProblem("");
-    if (availableYears[0]) setYear(availableYears[0]);
+    setChosen(null);
     setTab("home");
   }
 
   function browseDepartment(code: string) {
     if (!code) return;
+    warmEngine();
     clearPlace();
     setDepartment(code);
     setFilters(EMPTY_FILTERS);
@@ -731,9 +914,10 @@ export default function ExplorerClient() {
 
   function chooseYear(next: string) {
     cancelRequest();
+    cancelPin();
     forgetSaleLink();
     setSelectedSale(null);
-    setYear(next);
+    setChosen(next);
     setPage(0);
     setDuckError("");
     if (hasSearched && narrowScope) { requestSearch(); return; } // The same search, for the other year.
@@ -802,7 +986,7 @@ export default function ExplorerClient() {
     setQuerying(true);
     setDuckError("");
     try {
-      const database = await getDatabase();
+      const database = await engineOf(search);
       const connection = await database.connect();
       try {
         const { source, geography, conditions } = search;
@@ -834,8 +1018,9 @@ export default function ExplorerClient() {
 
   // "list" is the table: the name comes from the page address and must not change.
   const view = !wide ? (resultsView === "map" ? "map" : "rows") : resultsView === "list" ? "table" : resultsView;
-  const covering = view === "split" && Boolean(selectedSale); // The sale takes the place of the list; the map stays.
-  const beside = wide && view === "map" && Boolean(selectedSale); // The sale opens in a column beside the map.
+  const panelOpen = Boolean(selectedSale) || Boolean(pinRead); // A sale, or the wait for the sale of a pin.
+  const covering = view === "split" && panelOpen; // The sale takes the place of the list; the map stays.
+  const beside = wide && view === "map" && panelOpen; // The sale opens in a column beside the map.
 
   const forgetSaleLink = () => {
     const url = new URL(window.location.href);
@@ -843,27 +1028,73 @@ export default function ExplorerClient() {
     window.history.replaceState(null, "", url);
     setSaleRestoreMessage("");
   };
-  const selectSale = useCallback((sale: Sale) => { setSelectedSale(sale); setSaleRestoreMessage(""); }, []);
+  const selectSale = useCallback((sale: Sale) => { cancelPin(); setSelectedSale(sale); setSaleRestoreMessage(""); }, [cancelPin]);
   const openSale = (sale: Sale) => {
-    if (!selectedSale) listScroll.current = window.scrollY;
+    if (!panelOpen) listScroll.current = window.scrollY;
     selectSale(sale);
+  };
+  /** A pin opens the most recent sale of its parcel. One that is not on the page is read at that moment. */
+  const openPin = (pin: Pin) => {
+    if (!search) return;
+    const known = sales.find((sale) => sale.key === pin.sale.sale_key) ?? opened.current.sales.get(pin.sale.sale_key);
+    if (known) { openSale(known); return; }
+    if (!panelOpen) listScroll.current = window.scrollY;
+    const request = ++pinRef.current; // A pin opened meanwhile wins.
+    const { key, source, geography, conditions } = search;
+    setPinRead({ pin, failed: false });
+    void (async () => {
+      try {
+        const database = await engineOf(search);
+        const connection = await database.connect();
+        try {
+          const rows = await connection.query(pageRowsSql(source, geography, conditions, [pin.sale]));
+          const [sale] = groupSales(rows.toArray().map(toRow), [pin.sale.sale_key]);
+          if (request !== pinRef.current) return;
+          if (!sale) throw new Error(`The sale of the pin ${pin.parcel} was not found`);
+          if (opened.current.key === key) opened.current.sales.set(sale.key, sale);
+          selectSale(sale);
+        } finally { await connection.close(); }
+      } catch (error) {
+        if (request !== pinRef.current) return;
+        console.error(error);
+        setPinRead({ pin, failed: true });
+      }
+    })();
   };
   // Previous and next: one history entry for the visit of the page, not one per sale.
   const moveTo = (sale: Sale) => { popNavigationRef.current = true; selectSale(sale); };
+  /**
+   * A sale of the history of a parcel or of an address opens in the panel. It may be of another year, or outside the
+   * filters: it is kept apart from the list, like the sale of a pin, so that back and forward find it.
+   */
+  const openRelated = (sale: Sale) => {
+    if (sale.key === selectedSale?.key && !pinRead) return; // Already open: nothing changes, not even the history of the browser.
+    const listed = sales.find((item) => item.key === sale.key);
+    if (!listed && search && opened.current.key === search.key) opened.current.sales.set(sale.key, sale);
+    if (panelOpen) popNavigationRef.current = true; // From one sale to the next in the panel: one history entry for the visit.
+    else listScroll.current = window.scrollY;
+    selectSale(listed ?? sale);
+    // The row chosen leaves with the sale it was in: the focus goes to the title of the sale now shown.
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-sale-detail] [data-sale-title]")?.focus());
+  };
   const closeSale = () => {
-    const sale = selectedSale;
-    if (!sale) return;
+    // The wait for the sale of a pin closes like a sale; the sale that was open under it closes with it.
+    const sale = pinRead ? null : selectedSale;
+    const parcel = pinRead ? pinRead.pin.parcel : sale?.parcelKey;
+    if (!panelOpen) return;
+    cancelPin();
     forgetSaleLink();
     setSelectedSale(null);
     const top = view === "split" ? listScroll.current : null;
     listScroll.current = null;
     // The list is back in the page: put it where it was, and the keyboard focus on the sale that was open
-    // (its row, or its pin when only the map is shown).
+    // (its row, or the pin of its parcel when the sale is not in the list, or when only the map is shown).
     window.requestAnimationFrame(() => {
       if (top !== null) window.scrollTo({ top });
-      const row = [...document.querySelectorAll<HTMLElement>(`[data-toggle="${CSS.escape(sale.key)}"]`)].find((element) => element.offsetParent);
-      const pin = document.querySelector(`.pin[data-sale="${CSS.escape(sale.key)}"]`)?.closest<HTMLElement>(".leaflet-marker-icon");
-      // Neither a row nor a pin (the map alone, for sales without a position): the title of the results.
+      // Its row in the list, or among the sales of the searched address.
+      const row = sale ? [...document.querySelectorAll<HTMLElement>(`[data-toggle="${CSS.escape(sale.key)}"], button[data-related="${CSS.escape(sale.key)}"]`)].find((element) => element.offsetParent) : undefined;
+      const pin = parcel ? document.querySelector(`.pin[data-parcel="${CSS.escape(parcel)}"]`)?.closest<HTMLElement>(".leaflet-marker-icon") : null;
+      // Neither a row nor a pin (the map alone, for sales without a position; a pin back in its group): the title of the results.
       (row ?? pin ?? document.querySelector<HTMLElement>("[data-results-title]"))?.focus({ preventScroll: top !== null });
     });
   };
@@ -872,15 +1103,20 @@ export default function ExplorerClient() {
 
   const selectedKey = selectedSale?.key ?? null;
   useEffect(() => {
+    const wasOpen = panelWasOpen.current;
+    panelWasOpen.current = panelOpen;
+    if (!covering || wasOpen) return;
+    // The list was scrolled: bring the sale, or the wait for it, to the top, under the bar that stays there.
+    const panel = document.querySelector<HTMLElement>("[data-sale-detail], [data-sale-waiting]");
+    const bar = document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
+    if (panel && panel.getBoundingClientRect().top < bar) panel.scrollIntoView({ block: "start" });
+  }, [covering, panelOpen]);
+  useEffect(() => {
     const wasOpen = saleWasOpen.current;
     saleWasOpen.current = Boolean(selectedKey);
     if (!selectedKey || !(covering || beside) || wasOpen) return;
-    const panel = document.querySelector<HTMLElement>("[data-sale-detail]");
-    if (!panel) return;
-    // The list was scrolled: bring the sale to the top, under the bar that stays there.
-    const bar = document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
-    if (covering && panel.getBoundingClientRect().top < bar) panel.scrollIntoView({ block: "start" });
-    panel.querySelector<HTMLElement>("[data-sale-title]")?.focus({ preventScroll: true });
+    // The sale of a pin gets the focus when it is shown, not while it is read: there is no title to go to before.
+    document.querySelector<HTMLElement>("[data-sale-detail] [data-sale-title]")?.focus({ preventScroll: true });
   }, [beside, covering, selectedKey]);
 
   const distanceOf = useCallback((sale: Sale) => isLocated(place) && sale.latitude !== null && sale.longitude !== null
@@ -891,11 +1127,16 @@ export default function ExplorerClient() {
     url.searchParams.set("sale", selectedSale.key);
     await navigator.clipboard.writeText(url.toString());
   };
-  const saleDetail = (placement: "row" | "column" | "sheet") => selectedSale && <SaleDetail sale={selectedSale} far={distanceOf(selectedSale)}
-    onClose={placement === "sheet" ? undefined : closeSale} back={placement === "column" && view === "split"} onCopy={copySaleLink}
-    onPrevious={selectedSaleIndex > 0 ? () => moveTo(sales[selectedSaleIndex - 1]) : undefined}
-    onNext={selectedSaleIndex >= 0 && selectedSaleIndex < sales.length - 1 ? () => moveTo(sales[selectedSaleIndex + 1]) : undefined}
-    onMethod={() => setMethodOpen(true)} />;
+  // A sale opened from its pin and absent from the page has no neighbour in the list: neither previous nor next.
+  const saleDetail = (placement: "row" | "column" | "sheet") => pinRead
+    ? <SaleWaiting failed={pinRead.failed} onRetry={() => openPin(pinRead.pin)} onClose={placement === "sheet" ? undefined : closeSale} back={placement === "column" && view === "split"} />
+    : selectedSale && <SaleDetail sale={selectedSale} far={distanceOf(selectedSale)}
+      history={openParcel ? <ParcelSales sale={selectedSale} since={soldSince} onOpen={openRelated} onRetry={() => setParcelTurn((turn) => turn + 1)}
+        history={!search?.every ? null : parcelSales?.key === parcelRead ? parcelSales.history : { state: "reading", files: null }} /> : undefined}
+      onClose={placement === "sheet" ? undefined : closeSale} back={placement === "column" && view === "split"} onCopy={copySaleLink}
+      onPrevious={selectedSaleIndex > 0 ? () => moveTo(sales[selectedSaleIndex - 1]) : undefined}
+      onNext={selectedSaleIndex >= 0 && selectedSaleIndex < sales.length - 1 ? () => moveTo(sales[selectedSaleIndex + 1]) : undefined}
+      onMethod={() => setMethodOpen(true)} />;
 
   /* ---------- What is shown ---------- */
 
@@ -904,15 +1145,31 @@ export default function ExplorerClient() {
   const mapCentre = useMemo((): [number, number] | undefined => hasPoint(place) ? [place.latitude, place.longitude] : undefined, [place]);
   const nearRadius = search?.near?.radius;
   const mapNear = useMemo(() => mapCentre && nearRadius ? { centre: mapCentre, radius: nearRadius } : undefined, [mapCentre, nearRadius]);
+  const firstLoad = querying && !sales.length;
+  // The pins of the page are drawn first, and alone for the whole country; then those of every sale of the selection,
+  // with the pins of the page that are not among them (beyond the limit of the map).
+  const pagePinList = useMemo(() => pagePins(sales), [sales]);
+  const located = useMemo(() => pagePinList.reduce((sum, pin) => sum + pin.sales, 0), [pagePinList]);
+  const selectionPins = search && pins?.key === search.key ? pins.found : null;
+  const pinsPending = Boolean(pinsKey) && pins?.key !== pinsKey;
+  const mapPins = useMemo(() => {
+    if (!selectionPins) return pagePinList;
+    const drawn = new Set(selectionPins.pins.map((pin) => pin.parcel));
+    const others = pagePinList.filter((pin) => !drawn.has(pin.parcel));
+    return others.length ? [...selectionPins.pins, ...others] : selectionPins.pins;
+  }, [pagePinList, selectionPins]);
+  const mapSales = useMemo((): MapSales => selectionPins
+    ? { all: true, placed: selectionPins.located, total: resultCount ?? 0, parcels: selectionPins.parcels, early: Boolean(search?.early) }
+    : { all: false, placed: located, total: sales.length, pending: pinsPending },
+  [located, pinsPending, resultCount, sales.length, search?.early, selectionPins]);
   // The search whose sales were placed on the map at least once: an older page of it keeps the map, and the view chosen on it.
-  const located = useMemo(() => sales.filter((sale) => sale.latitude !== null && sale.longitude !== null).length, [sales]);
   const [mappedSearch, setMappedSearch] = useState<string | null>(null);
-  if (search && located > 0 && mappedSearch !== search.key) setMappedSearch(search.key);
-  // Nothing to draw: no sale of the page has a position and no address was searched. A map of the whole
-  // country would say nothing about these sales (every year before the positions start is in this case).
-  const noMap = sales.length > 0 && located === 0 && !mapCentre && mappedSearch !== search?.key;
-  // Known before the search answers: a year published without any position. The map is then not shown first and withdrawn after.
-  const unplacedYear = year !== "all" && Boolean(manifest) && !manifest?.geography?.[year];
+  if (search && mapPins.length > 0 && mappedSearch !== search.key) setMappedSearch(search.key);
+  const nothingToDraw = !mapPins.length && !mapCentre && mappedSearch !== search?.key;
+  // Nothing to draw: no sale has a position and no address was searched. A map of the whole country would say nothing about these sales.
+  const noMap = sales.length > 0 && nothingToDraw && !pinsPending;
+  // Not known yet: the frame of the map waits, rather than a map shown first and withdrawn after.
+  const mapWaiting = nothingToDraw && (firstLoad || pinsPending);
   const geographyCoverage = useMemo(() => {
     const entries = year === "all"
       ? Object.values(manifest?.geography ?? {})
@@ -970,7 +1227,10 @@ export default function ExplorerClient() {
     const next = key.startsWith("address:") ? banPlaces[Number(key.slice("address:".length))] : matches.find((item) => placeKey(item) === key);
     if (next) choosePlace(next);
   };
-  const typeQuery = (value: string) => { setQuery(value); setBanPlaces([]); setSearchWaiting(false); setSearchMessage(""); geocodeRef.current += 1; };
+  const typeQuery = (value: string) => {
+    if (value.trim()) warmEngine(); // A place is being typed: its sales will be searched. Not before, the engine weighs several megabytes.
+    setQuery(value); setBanPlaces([]); setSearchWaiting(false); setSearchMessage(""); geocodeRef.current += 1;
+  };
   const tryExample = (example: string) => { typeQuery(example); setSearchWaiting(true); };
   const searchBox = (large: boolean) => <SearchBox value={query} onChange={typeQuery} onSubmit={() => void searchAddress()} suggestions={suggestions} onChoose={chooseSuggestion}
     waiting={searchWaiting} onClear={!large && place ? goHome : undefined} large={large} autoFocus={large && wide} />;
@@ -992,11 +1252,11 @@ export default function ExplorerClient() {
     : <ErrorNote className="mt-4"><p>{loadMessage || NOT_PUBLISHED}</p><button type="button" className="link mt-1" onClick={() => window.location.reload()}>Recharger la page</button></ErrorNote>);
 
   const shownYear = search?.year ?? year; // While another year is being read, the list is still the one of the year before.
-  const heading = resultCount === null ? (duckError ? "Les ventes ne sont pas affichées" : "Recherche des ventes…")
+  const heading = resultCount === null ? (duckError ? "Les ventes ne sont pas affichées"
+    : reading ? `Lecture des ventes : ${plural(reading.done, "fichier")} sur ${count(reading.total)}…` : "Recherche des ventes…")
     : `${plural(resultCount, "vente")}${search?.near ? ` à moins de ${distance(search.near.radius)}` : search?.street ? " dans la rue" : ""}${shownYear !== "all" ? ` en ${shownYear}` : ""}`;
   // A link whose place could not be found, or data that could not be read: nothing is being searched.
   const stopped = Boolean(placeRestoreMessage) || loadState === "error" || loadState === "empty";
-  const firstLoad = querying && !sales.length;
   const saleRows = <div aria-busy={querying} className={querying ? "opacity-60" : undefined}>
     <SaleList sales={sales} columns={shownColumns} selected={selectedKey} onToggle={toggleSale} distanceOf={distanceOf} />
   </div>;
@@ -1009,9 +1269,12 @@ export default function ExplorerClient() {
         <div><p className="text-ink-2">La carte n’a pas pu s’afficher. Les ventes restent dans la liste.</p><button type="button" className="link mt-2" onClick={retry}>Réessayer</button></div>
       </div>
     )}>
-      <SaleMap className={className} sales={sales} selected={selectedKey} onSelect={openSale} viewKey={search?.key ?? ""}
-        centre={mapCentre} near={mapNear} wheel={wide} since={since} />
+      <SaleMap className={className} pins={mapPins} sales={mapSales} selected={pinRead ? pinRead.pin.parcel : selectedSale?.parcelKey ?? null} onSelect={openPin}
+        viewKey={search?.key ?? ""} centre={mapCentre} near={mapNear} wheel={wide} since={since} />
     </Boundary>
+  );
+  const mapPlaceholder = (className: string) => (
+    <div className={`map-frame grid place-items-center p-6 text-center ${className}`}><p role="status" className="text-ink-2" data-map-pending>Recherche des positions…</p></div>
   );
   const noMapNotice = (
     <div data-map-count="0">
@@ -1020,10 +1283,16 @@ export default function ExplorerClient() {
         // The button leaves with this message: the focus goes to the title of the results, above the list.
         window.requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-results-title]")?.focus({ preventScroll: true }));
       }}>Afficher la liste</button> : undefined}>
-        <p>Aucune vente de cette page n’a de position publiée.{since ? ` Les positions ne sont disponibles que depuis ${since}.` : ""}</p>
+        {selectionPins
+          ? <p>Aucune vente de cette sélection n’a de position publiée.{since ? ` Avant ${since}, une vente est placée quand sa parcelle a été vendue depuis.` : ""}</p>
+          : <p>Aucune vente de cette page n’a de position publiée.{since ? ` Les positions ne sont disponibles que depuis ${since}.` : ""}</p>}
       </Empty>
     </div>
   );
+  const mapOrNot = (className: string) => noMap ? noMapNotice : mapWaiting ? mapPlaceholder(className) : map(className);
+  const addressHistory = addressRead && addressSales?.key === addressRead ? addressSales.history : null;
+  const addressBlock = (className = "") => addressHistory && <AddressSales className={className} history={addressHistory} since={soldSince} selected={selectedKey} onOpen={openRelated}
+    onShow={() => setAddressAsked({ key: addressRead, turn: 1 })} onRetry={() => setAddressAsked({ key: addressRead, turn: addressTurn + 1 })} />;
   const nothing = duckError ? null : !search ? null : (
     <Empty title="Aucune vente ne correspond" actions={<>
       {tagCount > 0 && <button type="button" className="btn" onClick={() => applyFilters(placeFilters())}>Retirer les filtres</button>}
@@ -1127,7 +1396,7 @@ export default function ExplorerClient() {
                     const found = row ? communeOf(row) : place;
                     if (!found) return;
                     choosePlace(found);
-                    if (forYear !== null) setYear(String(forYear));
+                    if (forYear !== null) setChosen(String(forYear));
                   }}
                   onAllCommunes={clearPlace} onMethod={() => setMethodOpen(true)} />
               ) : (
@@ -1169,29 +1438,33 @@ export default function ExplorerClient() {
 
                       {duckError && <ErrorNote className="mt-3"><p>{duckError}</p>{duckError === SEARCH_FAILED && <button type="button" className="link mt-1" onClick={requestSearch}>Réessayer</button>}</ErrorNote>}
                       {saleRestoreMessage && <ErrorNote className="mt-3"><p>{saleRestoreMessage}</p><button type="button" className="link mt-1" onClick={forgetSaleLink}>Oublier ce lien</button></ErrorNote>}
-                      {search?.street && <Note className="mt-3">Les positions des parcelles ne sont pas disponibles pour cette période{since ? ` (elles commencent en ${since})` : ""} : les ventes affichées sont celles de la rue, quelle que soit la distance.</Note>}
-                      {search?.near?.since && <Note className="mt-3">Recherche par distance : seules les ventes depuis le {day(search.near.since)} ont une position. Les ventes plus anciennes ne sont pas affichées.</Note>}
+                      {search?.street && <Note className="mt-3">Les positions des parcelles ne sont pas disponibles pour ce département : les ventes affichées sont celles de la rue, quelle que soit la distance.</Note>}
+                      {search?.near && search.early && since && <Note className="mt-3">Recherche par distance : avant {since}, une vente n’est trouvée que si sa parcelle a été vendue depuis.{search.at ? " Les ventes de l’adresse elle-même sont toujours affichées." : ""}</Note>}
                       {search?.near && <Note className="mt-3">Recherche limitée au département de l’adresse, {departmentName(search.department)} : près de sa limite, des ventes du département voisin peuvent manquer.</Note>}
 
                       {search && sales.length > 0 && <div className="mt-4">
                         {search.narrow
-                          ? <SelectionFigures figures={figures?.key === search.key ? figures.rows : null} pending={figures?.key !== search.key} marketOnly={search.marketOnly} onMethod={() => setMethodOpen(true)} />
+                          ? <SelectionFigures figures={figures?.key === search.key ? figures.rows : null} pending={figures?.key !== search.key} marketOnly={search.marketOnly} onMethod={() => setMethodOpen(true)}
+                            yearly={yearly?.key === search.key ? yearly.rows : null} years={search.years} period={(item: number) => publishedPeriod(manifest, item)} wide={wide} />
                           : <Note>Les prix médians de la sélection sont calculés pour un département, une commune ou une adresse, pas pour toute la France.</Note>}
                       </div>}
 
                       <div className="mt-4">
                         {firstLoad && view !== "map" ? <ListSkeleton />
-                          : firstLoad && unplacedYear && !mapCentre ? null
-                          : !sales.length && !querying ? nothing
+                          // No sale around the address for this search: its own sales, of every year, are still listed. One of them opens in place of the message.
+                          : !sales.length && !querying ? <>{addressBlock("max-w-3xl")}{wide && panelOpen ? <div className="border-y border-line py-4">{saleDetail("column")}</div> : nothing}</>
                           : view === "split" ? (
                             <div className="grid gap-5 lg:grid-cols-[minmax(24rem,5fr)_7fr]">
                               <div className="min-w-0">
-                                {covering ? <div className="border-t border-line pt-4">{saleDetail("column")}</div> : <>{saleRows}{pager}</>}
+                                {covering ? <div className="border-t border-line pt-4">{saleDetail("column")}</div> : <>{addressBlock()}{saleRows}{pager}</>}
                               </div>
-                              <div className="min-w-0">{noMap ? noMapNotice : map("sticky top-[calc(var(--top)+0.75rem)] h-[calc(100dvh-var(--top)-1.5rem)] min-h-96")}</div>
+                              <div className="min-w-0">{mapOrNot("sticky top-[calc(var(--top)+0.75rem)] h-[calc(100dvh-var(--top)-1.5rem)] min-h-96")}</div>
                             </div>
                           ) : view === "table" ? (
                             <>
+                              {addressBlock("max-w-3xl")}
+                              {/* A sale opened from its pin, or from the sales of the address, has no row in the table: it is shown above. */}
+                              {wide && panelOpen && selectedSaleIndex < 0 && <div className="mb-4 border-y border-line py-4">{saleDetail("column")}</div>}
                               <div aria-busy={querying} className={querying ? "opacity-60" : undefined}>
                                 <SaleTable sales={sales} columns={shownColumns} sort={sort} selected={selectedKey} onToggle={toggleSale} detail={saleDetail("row")}
                                   onSort={(next) => { setSort(next); setPage(0); void runDetailsQuery(0, appliedFilters, next); }} />
@@ -1200,13 +1473,14 @@ export default function ExplorerClient() {
                             </>
                           ) : view === "map" ? (
                             <>
-                              <div className={`grid gap-5 ${wide && selectedSale ? "lg:grid-cols-[minmax(0,1fr)_28rem]" : ""}`}>
-                                {noMap ? noMapNotice : map(wide ? "h-[calc(100dvh-var(--top)-6rem)] min-h-96" : "h-[70dvh] min-h-80")}
-                                {wide && selectedSale && <div className="h-[calc(100dvh-var(--top)-6rem)] min-h-96 overflow-y-auto pr-1">{saleDetail("column")}</div>}
+                              {addressBlock("max-w-3xl")}
+                              <div className={`grid gap-5 ${beside ? "lg:grid-cols-[minmax(0,1fr)_28rem]" : ""}`}>
+                                {mapOrNot(wide ? "h-[calc(100dvh-var(--top)-6rem)] min-h-96" : "h-[70dvh] min-h-80")}
+                                {beside && <div className="h-[calc(100dvh-var(--top)-6rem)] min-h-96 overflow-y-auto pr-1">{saleDetail("column")}</div>}
                               </div>
                               {pager}
                             </>
-                          ) : <>{saleRows}{pager}</>}
+                          ) : <>{addressBlock()}{saleRows}{pager}</>}
                       </div>
                     </>
                   )}
@@ -1230,7 +1504,7 @@ export default function ExplorerClient() {
       <FilterSheet open={filtersOpen} onClose={() => setFiltersOpen(false)} filters={filters} onChange={setFilter} onApply={() => applyFilters()} onReset={() => setFilters(placeFilters())}
         pending={pending} querying={querying} searched={hasSearched} aroundAddress={isLocated(place)} departments={departments} department={place?.department ?? department}
         onDepartment={(code) => { clearPlace(); setDepartment(code); }} problem={filterProblem} wide={wide} />
-      <Sheet open={!wide && Boolean(selectedSale)} onClose={closeSale} title="Vente" full>{saleDetail("sheet")}</Sheet>
+      <Sheet open={!wide && panelOpen} onClose={closeSale} title="Vente" full>{saleDetail("sheet")}</Sheet>
       <Method open={methodOpen} onClose={() => setMethodOpen(false)} wide={wide} years={coveredYears} published={published} since={since} coverage={geographyCoverage} />
     </div>
   );

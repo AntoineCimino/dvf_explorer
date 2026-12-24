@@ -252,6 +252,8 @@
   }
   .data-table td, .data-table tbody th { padding: 0.625rem 0.75rem; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; }
   .data-table :is(th, td).num { text-align: right; }
+  /* The first column stays in view when the others scroll sideways. */
+  .data-table-pinned :is(th, td):first-child { position: sticky; left: 0; background: var(--bg); }
   .data-table tbody tr.is-row:hover, .data-table tbody tr.is-hover { background: var(--bg-subtle); }
   .data-table tbody tr.is-open { background: var(--brand-soft); }
   .sort { display: inline-flex; align-items: center; gap: 0.25rem; font: inherit; color: inherit; }
@@ -260,9 +262,11 @@
   th[aria-sort] .sort, th[aria-sort] .sort > .icon { color: var(--brand); }
 
   /* A sale in the list. */
-  .sale-row { display: block; width: 100%; padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); text-align: left; }
-  .sale-row:hover, .sale-row.is-hover { background: var(--bg-subtle); }
-  .sale-row.is-open { background: var(--brand-soft); box-shadow: inset 3px 0 0 var(--brand); }
+  .sale-row, .related-row { display: block; width: 100%; padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); text-align: left; }
+  .sale-row:hover, .sale-row.is-hover, .related-row:hover { background: var(--bg-subtle); }
+  .sale-row.is-open, .related-row.is-open { background: var(--brand-soft); box-shadow: inset 3px 0 0 var(--brand); }
+  /* A sale of the same address or parcel, listed beside the search: the same row, more compact. */
+  .related-row { padding-block: 0.5rem; }
 
   /* Property types: a colour and an icon, never the colour alone. */
   .kind { display: inline-flex; align-items: center; gap: 0.375rem; }
@@ -288,9 +292,11 @@
   .pin.is-hover { border-color: var(--ink); box-shadow: 0 0 0 2px var(--ink), 0 1px 3px rgb(0 0 0 / 0.3); }
   .pin.is-open { border-color: var(--ink); background: var(--ink); color: var(--bg); }
   .pin-here { position: absolute; left: 0; top: 0; translate: -50% -50%; width: 1rem; height: 1rem; border: 3px solid var(--bg); border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 2px var(--brand); }
+  /* A group of pins: round for a few sales, and as wide as its number for thousands of them. */
   .cluster {
-    display: grid; place-items: center; width: 2.25rem; height: 2.25rem; border: 2px solid var(--bg); border-radius: 50%;
-    background: var(--brand); color: var(--on-brand); font-size: 0.8125rem; font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / 0.3);
+    position: absolute; left: 50%; top: 0; translate: -50% 0; display: grid; place-items: center; min-width: 2.25rem; height: 2.25rem; padding: 0 0.375rem;
+    border: 2px solid var(--bg); border-radius: 999px; background: var(--brand); color: var(--on-brand); font-size: 0.8125rem; font-weight: 600;
+    white-space: nowrap; font-variant-numeric: tabular-nums; box-shadow: 0 1px 3px rgb(0 0 0 / 0.3);
   }
   /* The group that holds the open sale. */
   .cluster.is-open { background: var(--ink); color: var(--bg); box-shadow: 0 0 0 2px var(--ink), 0 1px 3px rgb(0 0 0 / 0.3); }

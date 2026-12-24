@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EMPTY_FILTERS } from "../src/filters.ts";
-import { readLink, writeLink, type PageState } from "../src/url-state.ts";
+import { chosenYear, defaultYear, readLink, writeLink, type PageState } from "../src/url-state.ts";
 
 const state: PageState = {
   filters: { ...EMPTY_FILTERS, minPrice: "100000", localType: "Appartement" },
@@ -101,4 +101,37 @@ test("a distance is read only with the numbered address it is measured from", ()
   assert.equal(readLink("?radius=300&place=33063&place_address=66+Cours+de+l%27Argonne&lat=999&lon=-0.57").filters.radius, "", "not a position on Earth");
   assert.equal(readLink("?radius=300&place=33063&place_address=Cours+de+l%27Argonne&lat=44.82&lon=-0.57").filters.radius, "", "a street without a number is searched by its name");
   assert.equal(readLink("?radius=300&place=33063&place_address=66+Cours+de+l%27Argonne&lat=44.82&lon=-0.57").filters.address, "", "the address filter is its own parameter");
+});
+
+const published = ["2026", "2025", "2024"];
+const bordeaux = "place=33063&place_kind=commune&place_label=BORDEAUX";
+
+test("without a chosen year, a place and a department show every year, the rest the newest", () => {
+  assert.equal(defaultYear(published, "details", true, "33"), "all");
+  assert.equal(defaultYear(published, "kpis", true, "33"), "all", "the trend of a place covers every year");
+  assert.equal(defaultYear(published, "details", false, "33"), "all");
+  assert.equal(defaultYear(published, "kpis", false, "33"), "2026", "every commune over every year is too much to read unasked");
+  assert.equal(defaultYear(published, "kpis", false, "all"), "2026");
+  assert.equal(defaultYear(published, "details", false, "all"), "2026", "every year of the whole country is every published file");
+  assert.equal(defaultYear(published, "home", false, null), "2026");
+  assert.equal(defaultYear([], "home", false, null), "all");
+});
+
+test("a link keeps the year it names, and a link without one names none", () => {
+  const year = (search: string) => chosenYear(readLink(search), published);
+  assert.equal(year(`?year=2024&department=33&tab=details&${bordeaux}`), "2024");
+  assert.equal(year("?year=2024"), "2024", "an older link without a tab opens the indicators of its year");
+  assert.equal(year(`?department=33&tab=details&${bordeaux}`), null);
+  assert.equal(year(`?year=1999&department=33&tab=details&${bordeaux}`), null, "a year that is not published");
+  assert.equal(year(""), null);
+  assert.equal(year("?year=all&department=all&tab=kpis"), "all", "every year of the indicators is shown when a link asks for it");
+});
+
+test("the year an address writes for its own page is not a choice that follows the visitor", () => {
+  const year = (search: string) => chosenYear(readLink(search), published);
+  // Bordeaux opens on every year and its address says so; its indicators without the place show the newest year.
+  assert.equal(year(`?year=all&department=33&tab=details&${bordeaux}`), null);
+  assert.equal(year("?year=all&department=33&tab=details"), null);
+  assert.equal(year("?year=2026&department=all&tab=kpis"), null);
+  assert.equal(year(`?year=2026&department=33&tab=details&${bordeaux}`), "2026");
 });

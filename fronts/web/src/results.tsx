@@ -1,24 +1,79 @@
 /** Around the list of sales: figures of the whole selection, choice of view, order, waiting and empty states. */
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { COLUMNS } from "./columns.ts";
-import { count, money, plural } from "./format.ts";
+import { NONE, count, money, plural } from "./format.ts";
 import { Icon, type IconName } from "./icons.tsx";
 import { KIND_ICONS } from "./sale-views.tsx";
-import type { Kind, KindFigures, Sort } from "./sales.ts";
+import type { Kind, KindFigures, Sort, YearFigures } from "./sales.ts";
 import { Select } from "./ui.tsx";
 import type { ResultsView } from "./url-state.ts";
 
 const KIND_PLURALS: Record<Kind, string> = { flat: "Appartements", house: "Maisons", premises: "Locaux commerciaux ou industriels", land: "Terrains", other: "Autres biens" };
 
+/** In the table by year, where every column of a year counts. The figures above it give the full name. */
+const KIND_SHORT: Record<Kind, string> = { ...KIND_PLURALS, premises: "Locaux", other: "Autres" };
+
+/** Under this number of sales, a median says little: it is not shown. */
+const MEDIAN_SALES = 5;
+
+/**
+ * The median of each property type year by year: over several years, one median mixes the prices of the first
+ * and of the last. Shown when the sales cover two years or more; `yearly` is null while it is computed.
+ */
+function YearlyMedians({ kinds, yearly, years, period, open }: {
+  kinds: Kind[]; // The types of the figures above, in their order.
+  yearly: YearFigures[] | null;
+  years: number[]; // The published years the search covers.
+  period: (year: number) => string;
+  open: boolean;
+}) {
+  const scroller = useRef<HTMLDivElement>(null);
+  // Where the years do not all fit, the most recent ones are in view first.
+  const showLatest = () => { if (scroller.current) scroller.current.scrollLeft = scroller.current.scrollWidth; };
+  useEffect(showLatest, [yearly]);
+  const sold = yearly ? [...new Set(yearly.map((line) => line.year))].sort((left, right) => left - right) : [];
+  if (yearly && sold.length < 2) return null;
+  // From the first to the last year with a sale: a year without any in between is shown as such.
+  const columns = yearly ? [...new Set([...years.filter((year) => year > sold[0] && year < sold[sold.length - 1]), ...sold])].sort((left, right) => left - right) : years;
+  const used = (kind: Kind, year: number) => yearly?.find((line) => line.kind === kind && line.year === year);
+  const few = yearly !== null && kinds.some((kind) => columns.some((year) => (used(kind, year)?.used ?? 0) < MEDIAN_SALES));
+  return (
+    <details className="mt-3" open={open} onToggle={showLatest} data-yearly={yearly ? "ready" : "pending"}>
+      <summary className="flex w-fit items-center gap-1.5 text-sm font-semibold"><Icon name="chevron-right" size={16} className="[details[open]_&]:rotate-90" />Prix médian au m² par année</summary>
+      <div ref={scroller} className="scroll-x mt-1" role={yearly ? undefined : "status"}>
+        {!yearly && <span className="sr-only">Calcul des prix médians par année…</span>}
+        <table className="data-table data-table-pinned" aria-hidden={yearly ? undefined : true}>
+          <thead><tr><th scope="col">Bien</th>{columns.map((year) => <th key={year} scope="col" className="num">{period(year)}</th>)}</tr></thead>
+          <tbody>{kinds.map((kind) => <tr key={kind}>
+            <th scope="row" className="whitespace-nowrap font-normal"><span className={`kind kind-${kind}`}><Icon name={KIND_ICONS[kind]} size={16} />{KIND_SHORT[kind]}</span></th>
+            {columns.map((year) => {
+              const line = used(kind, year);
+              return <td key={year} className="num whitespace-nowrap">{yearly
+                ? <><span className="block font-semibold">{line && line.used >= MEDIAN_SALES ? `${money(line.median)}/m²` : NONE}</span><span className="block text-sm text-ink-2">{plural(line?.used ?? 0, "vente")}</span></>
+                // The room of the two lines, so that the list under the table does not move when the figures arrive.
+                : <><span className="block"><span className="skeleton inline-block h-3.5 w-16 align-middle" /></span><span className="block text-sm"><span className="skeleton inline-block h-3 w-12 align-middle" /></span></>}</td>;
+            })}
+          </tr>)}</tbody>
+        </table>
+      </div>
+      {few && <p className="mt-2 text-sm text-ink-2">Pas de prix médian sous cinq ventes.</p>}
+    </details>
+  );
+}
+
 /**
  * Price per square metre of the whole selection, one line per property type: flats and houses are
  * never put in one median. `figures` is null when they could not be computed.
  */
-export function SelectionFigures({ figures, pending, marketOnly, onMethod }: {
+export function SelectionFigures({ figures, pending, marketOnly, onMethod, yearly, years, period, wide }: {
   figures: KindFigures[] | null;
   pending: boolean;
   marketOnly: boolean;
   onMethod: () => void;
+  yearly: YearFigures[] | null; // The same figures year by year; null while they are computed.
+  years: string[]; // The published years the search covers: year by year when there are several.
+  period: (year: number) => string; // "2021 S2": a year as the charts name it.
+  wide: boolean; // A wide screen has room for the table: it is open at first.
 }) {
   if (pending) {
     return <div className="flex flex-wrap gap-x-12 gap-y-3 py-1" role="status"><span className="sr-only">Calcul des prix au mètre carré…</span>
@@ -43,6 +98,7 @@ export function SelectionFigures({ figures, pending, marketOnly, onMethod }: {
       <p className="mt-2 text-sm text-ink-2">
         Ventes d’un seul logement ou local{marketOnly ? ", hors échanges et expropriations" : ""}.<span className="hidden sm:inline"> Le prix comprend les dépendances et le terrain vendus avec.</span> {method}
       </p>
+      {years.length > 1 && <YearlyMedians kinds={figures.map((line) => line.kind)} yearly={yearly} years={years.map(Number)} period={period} open={wide} />}
     </section>
   );
 }

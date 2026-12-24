@@ -1,11 +1,12 @@
 /** Sales as a list, as a table, and one sale in detail. */
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { COLUMNS, GROUPS, fieldText } from "./columns.ts";
-import { NONE, area, count, day, distance, money } from "./format.ts";
+import { NONE, area, count, day, distance, money, plural, priceChange } from "./format.ts";
+import { mainParcelName, priceChanges, propertyBasis, sameProperty } from "./history.ts";
 import { hoverSale } from "./hover.ts";
 import { Icon, type IconName } from "./icons.tsx";
 import { SALE_FIELD_LABELS, natureLabel, saleKind, type Kind, type Sale, type Sort } from "./sales.ts";
-import { Select } from "./ui.tsx";
+import { ErrorNote, Select } from "./ui.tsx";
 
 export const KIND_ICONS: Record<Kind, IconName> = { flat: "building-2", house: "house", premises: "store", land: "trees", other: "layers-2" };
 export const KIND_NAMES: Record<Kind, string> = { flat: "Appartement", house: "Maison", premises: "Local", land: "Terrain", other: "Autre" };
@@ -18,8 +19,8 @@ export function KindLabel({ sale, className = "" }: { sale: Sale; className?: st
 
 const firstAddress = (sale: Sale) => sale.addresses[0] ?? "Adresse non publiée";
 const hover = (sale: Sale) => ({
-  onPointerEnter: () => hoverSale(sale.key), onPointerLeave: () => hoverSale(null),
-  onFocus: () => hoverSale(sale.key), onBlur: () => hoverSale(null),
+  onPointerEnter: () => hoverSale(sale.key, sale.parcelKey), onPointerLeave: () => hoverSale(null),
+  onFocus: () => hoverSale(sale.key, sale.parcelKey), onBlur: () => hoverSale(null),
 });
 
 export function ColumnPicker({ columns, custom, onChange, compact = false }: {
@@ -88,8 +89,8 @@ export function SaleTable({ sales, columns, sort, selected, onSort, onToggle, de
           {sales.map((sale) => {
             const open = sale.key === selected;
             return <Fragment key={sale.key}>
-              <tr data-sale={sale.key} onClick={() => onToggle(sale)} className={`is-row cursor-pointer ${open ? "is-open" : ""}`}
-                onPointerEnter={() => hoverSale(sale.key)} onPointerLeave={() => hoverSale(null)}>
+              <tr data-sale={sale.key} data-parcel={sale.parcelKey} onClick={() => onToggle(sale)} className={`is-row cursor-pointer ${open ? "is-open" : ""}`}
+                onPointerEnter={() => hoverSale(sale.key, sale.parcelKey)} onPointerLeave={() => hoverSale(null)}>
                 <td className="pr-0"><button type="button" data-toggle={sale.key} aria-expanded={open} aria-label={`Détail de la vente, ${firstAddress(sale)}`}
                   onClick={(event) => { event.stopPropagation(); onToggle(sale); }} className="grid size-6 place-items-center rounded-md text-ink-2"><Icon name={open ? "chevron-down" : "chevron-right"} size={16} /></button></td>
                 {shown.map(({ id, value, numeric }) => <td key={id}
@@ -125,7 +126,7 @@ export function SaleList({ sales, columns, selected, onToggle, distanceOf }: {
         const facts = [sale.rooms && `${count(sale.rooms)} pièce${sale.rooms > 1 ? "s" : ""}`, sale.surface && area(sale.surface), sale.land && `terrain ${area(sale.land)}`].filter(Boolean);
         const added = extra.map((column) => [column.label, column.value(sale)]).filter(([, value]) => value !== NONE);
         return <li key={sale.key}>
-          <button type="button" data-sale={sale.key} data-toggle={sale.key} aria-expanded={open} onClick={() => onToggle(sale)} className={`sale-row ${open ? "is-open" : ""}`} {...hover(sale)}>
+          <button type="button" data-sale={sale.key} data-parcel={sale.parcelKey} data-toggle={sale.key} aria-expanded={open} onClick={() => onToggle(sale)} className={`sale-row ${open ? "is-open" : ""}`} {...hover(sale)}>
             <span className="flex items-baseline justify-between gap-4">
               <span className="num text-md font-semibold">{sale.price === null ? "Prix non publié" : money(sale.price)}</span>
               {sale.pricePerM2 !== null && <span className="num text-ink-2">{money(sale.pricePerM2)}/m²</span>}
@@ -152,9 +153,178 @@ function whyNoPricePerM2(sale: Sale) {
   return "surface non publiée";
 }
 
-export function SaleDetail({ sale, far, onCopy, onClose, back = false, onPrevious, onNext, onMethod }: {
+/* ---------- The history of a parcel and of an address ---------- */
+
+/**
+ * The sales of a parcel or of an address over every year, whatever the search. `unread`: the engine does not
+ * hold every year, and nothing is read before the visitor asks. `total`: their number before the limit.
+ */
+export type SaleHistory = { state: "unread" } | { state: "reading"; files: { done: number; total: number } | null } | { state: "failed" } | { state: "ready"; sales: Sale[]; total: number };
+
+const newestFirst = (left: Sale, right: Sale) => left.date < right.date ? 1 : left.date > right.date ? -1 : left.key < right.key ? -1 : 1;
+/** "Lecture… : 7 fichiers sur 19…" while files are read, as the title of the results says it. */
+const readingText = (what: string, files: { done: number; total: number } | null) => files ? `${what} : ${plural(files.done, "fichier")} sur ${count(files.total)}…` : `${what}…`;
+const moreText = (hidden: number) => hidden > 1 ? `Afficher les ${count(hidden)} autres` : "Afficher l’autre";
+const beyondText = (shown: number, total: number) => `Les ${count(shown)} ventes les plus récentes sont affichées, sur ${count(total)}.`;
+
+function HistoryWaiting({ what, files }: { what: string; files: { done: number; total: number } | null }) {
+  return (
+    <div role="status" className="mt-2">
+      {/* Said aloud at once; shown when files travel, which takes seconds. */}
+      <span className={files ? "text-sm text-ink-2" : "sr-only"}>{readingText(what, files)}</span>
+      <div aria-hidden="true" className="mt-1.5"><div className="skeleton h-4 w-3/5" /><div className="skeleton mt-2 h-4 w-4/5" /><div className="skeleton mt-2 h-4 w-2/5" /></div>
+    </div>
+  );
+}
+
+/** Shows the first rows of a list, and the others on request: the keyboard focus then goes to the first of them (`rows`: their buttons). */
+function useFirstRows(limit: number, total: number, resetOn: string, rows: string) {
+  const [all, setAll] = useState({ key: resetOn, shown: false });
+  const list = useRef<HTMLElement | null>(null);
+  const showsAll = all.key === resetOn && all.shown;
+  const showAll = () => {
+    setAll({ key: resetOn, shown: true });
+    window.requestAnimationFrame(() => list.current?.querySelectorAll<HTMLElement>(rows)[limit]?.focus());
+  };
+  return { shown: showsAll ? total : Math.min(limit, total), hidden: showsAll ? 0 : Math.max(0, total - limit), showAll, list };
+}
+
+/**
+ * In the panel of a sale: the other sales of its parcel over every year, whatever the search. The sales of the
+ * same property come first, with the change of price from one to the next. `history` is null for the whole
+ * country, where the parcel is not read.
+ */
+export function ParcelSales({ sale, history, since, onOpen, onRetry }: {
+  sale: Sale;
+  history: SaleHistory | null;
+  since: string; // "janvier 2014": first month of the published sales.
+  onOpen: (sale: Sale) => void;
+  onRetry: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const sales = history?.state === "ready" ? history.sales : [];
+  const same = sameProperty(sale, sales);
+  const others = sales.filter((item) => !same.includes(item)).sort(newestFirst);
+  const { shown, hidden, showAll, list } = useFirstRows(5, others.length, sale.key, "[data-parcel-others] button[data-open]");
+  const title = useId();
+  const parcel = mainParcelName(sale);
+  const changes = same.length > 1 ? priceChanges(same) : new Map();
+  const natures = same.some((item) => item.nature !== "Vente");
+  const elsewhere = others.some((item) => (item.addresses[0] ?? "") !== (sale.addresses[0] ?? ""));
+  const open = (item: Sale) => ({ onClick: () => onOpen(item), className: "is-row cursor-pointer", "data-related": item.key });
+  const dateOf = (item: Sale) => <button type="button" className="link num" data-open onClick={(event) => { event.stopPropagation(); onOpen(item); }}>{day(item.date)}</button>;
+  return (
+    <section className="mt-6" aria-labelledby={title} data-parcel-sales={history?.state ?? "country"} ref={list}>
+      <h4 id={title} ref={heading} tabIndex={-1} className="text-base font-semibold">Sur la même parcelle</h4>
+      {!history ? <p className="mt-1 text-ink-2">Pour voir les autres ventes de cette parcelle, choisissez son département ou sa commune.</p>
+        // The button leaves with the message: the focus goes to the heading of what is read again.
+        : history.state === "failed" ? <ErrorNote className="mt-2"><p>Les autres ventes de cette parcelle n’ont pas pu être lues.</p><button type="button" className="link mt-1" onClick={() => { onRetry(); heading.current?.focus(); }}>Réessayer</button></ErrorNote>
+        : history.state !== "ready" ? <HistoryWaiting what="Lecture des autres ventes de la parcelle" files={history.state === "reading" ? history.files : null} />
+        : <>
+          <p className="mt-1 text-ink-2" data-parcel-count={history.total}>
+            {history.total ? plural(history.total, "autre vente publiée", "autres ventes publiées") : "Aucune autre vente publiée"} sur cette parcelle{parcel ? ` (${parcel})` : ""}{since ? ` depuis ${since}` : ""}.
+          </p>
+          {same.length > 1 && <>
+            <div className="scroll-x mt-4">
+              <table className="data-table" data-same-property>
+                <caption className="pb-1 text-left text-sm font-semibold">Ce bien, vendu {count(same.length)} fois</caption>
+                <thead><tr><th scope="col">Date</th>{natures && <th scope="col">Nature</th>}<th scope="col" className="num">Prix</th><th scope="col">Évolution</th></tr></thead>
+                <tbody>{same.map((item) => {
+                  const change = changes.get(item.key);
+                  const current = item.key === sale.key;
+                  return <tr key={item.key} {...(current ? { "aria-current": "true" as const, className: "is-open" } : open(item))}>
+                    <td className="whitespace-nowrap">{current ? <><span className="num">{day(item.date)}</span> <span className="text-sm text-ink-2">cette vente</span></> : dateOf(item)}</td>
+                    {natures && <td>{natureLabel(item.nature) || NONE}</td>}
+                    <td className="num font-semibold">{item.price === null ? "Non publié" : money(item.price)}</td>
+                    <td className="whitespace-nowrap">{change ? priceChange(change) : NONE}</td>
+                  </tr>;
+                })}</tbody>
+              </table>
+            </div>
+            <p className="mt-2 text-sm text-ink-2">{propertyBasis(sale)} L’évolution compare deux prix publiés : DVF ne dit ni si des travaux ont été faits, ni si une vente ne portait que sur une part du bien.</p>
+          </>}
+          {others.length > 0 && <div className="scroll-x mt-4">
+            <table className="data-table" data-parcel-others>
+              <caption className="pb-1 text-left text-sm font-semibold">{same.length > 1 ? "Les autres ventes de la parcelle" : "Les ventes de la parcelle"}</caption>
+              <thead><tr>
+                <th scope="col">Date</th><th scope="col">Bien</th><th scope="col" className="num">Surface</th><th scope="col" className="num">Prix</th><th scope="col" className="num">Prix au m²</th>
+                {elsewhere && <th scope="col">Adresse</th>}
+              </tr></thead>
+              <tbody>{others.slice(0, shown).map((item) => <tr key={item.key} {...open(item)}>
+                <td className="whitespace-nowrap">{dateOf(item)}</td>
+                <td className="min-w-44"><KindLabel sale={item} /></td>
+                <td className="num">{area(item.surface)}</td>
+                <td className="num font-semibold">{item.price === null ? "Non publié" : money(item.price)}</td>
+                <td className="num">{item.pricePerM2 === null ? NONE : `${money(item.pricePerM2)}/m²`}</td>
+                {elsewhere && <td className="min-w-48">{firstAddress(item)}</td>}
+              </tr>)}</tbody>
+            </table>
+          </div>}
+          {hidden > 0 && <button type="button" className="btn mt-3" onClick={showAll}>{moreText(hidden)}</button>}
+          {history.total > sales.length && <p className="mt-2 text-sm text-ink-2">{beyondText(sales.length, history.total)}</p>}
+        </>}
+    </section>
+  );
+}
+
+/**
+ * Above the sales around a searched address: the sales at that address itself, over every year and whatever the
+ * filters. Compact: the list of the search comes right after.
+ */
+export function AddressSales({ history, since, selected, onOpen, onShow, onRetry, className = "" }: {
+  history: SaleHistory;
+  since: string; // "janvier 2014": first month of the published sales.
+  selected: string | null; // The open sale.
+  onOpen: (sale: Sale) => void;
+  onShow: () => void; // Reads the years the engine does not hold.
+  onRetry: () => void;
+  className?: string;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  // The button leaves once it is used: the focus goes to the heading of what is being read.
+  const ask = (read: () => void) => () => { read(); heading.current?.focus(); };
+  const sales = history.state === "ready" ? history.sales : [];
+  const { shown, hidden, showAll, list } = useFirstRows(3, sales.length, sales[0]?.key ?? "", "button[data-open]");
+  const title = useId();
+  const changes = priceChanges(sales);
+  return (
+    <section className={`mb-5 ${className}`} aria-labelledby={title} data-address-sales={history.state} ref={list}>
+      <h3 id={title} ref={heading} tabIndex={-1} className="text-md">À cette adresse</h3>
+      {history.state === "unread" ? <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-2 text-ink-2">
+        <span>Les ventes de cette adresse, toutes années confondues, ne sont pas encore lues.</span><button type="button" className="btn" onClick={ask(onShow)}>Afficher</button>
+      </p>
+        : history.state === "failed" ? <ErrorNote className="mt-2"><p>Les ventes de cette adresse n’ont pas pu être lues.</p><button type="button" className="link mt-1" onClick={ask(onRetry)}>Réessayer</button></ErrorNote>
+        : history.state === "reading" ? <HistoryWaiting what="Lecture des ventes de cette adresse" files={history.files} />
+        : <>
+          <p className="mt-1 text-ink-2" data-address-count={history.total}>{history.total
+            ? `${plural(history.total, "vente publiée", "ventes publiées")}${since ? ` depuis ${since}` : ""}, toutes années confondues et sans tenir compte des filtres.`
+            : `Aucune vente trouvée à cette adresse${since ? ` depuis ${since}` : ""}. Les ventes voisines sont dans la liste.`}</p>
+          {sales.length > 0 && <ul className="mt-2 border-t border-line">
+            {sales.slice(0, shown).map((sale) => {
+              const change = changes.get(sale.key);
+              return <li key={sale.key}>
+                <button type="button" data-related={sale.key} data-open aria-current={sale.key === selected ? "true" : undefined} onClick={() => onOpen(sale)}
+                  className={`related-row ${sale.key === selected ? "is-open" : ""}`} {...hover(sale)}>
+                  <span className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2"><span className="num">{day(sale.date)}</span><KindLabel sale={sale} />{sale.surface !== null && <span className="num text-ink-2">{area(sale.surface)}</span>}</span>
+                    <span className="num ml-auto"><span className="font-semibold">{sale.price === null ? "Prix non publié" : money(sale.price)}</span>{sale.pricePerM2 !== null && <span className="text-ink-2">, {money(sale.pricePerM2)}/m²</span>}</span>
+                  </span>
+                  {change && <span className="num mt-0.5 block text-right text-sm text-ink-2" data-change>{priceChange(change)}</span>}
+                </button>
+              </li>;
+            })}
+          </ul>}
+          {hidden > 0 && <button type="button" className="btn mt-3" onClick={showAll}>{moreText(hidden)}</button>}
+          {history.total > sales.length && <p className="mt-2 text-sm text-ink-2">{beyondText(sales.length, history.total)}</p>}
+        </>}
+    </section>
+  );
+}
+
+export function SaleDetail({ sale, far, history, onCopy, onClose, back = false, onPrevious, onNext, onMethod }: {
   sale: Sale;
   far: number | null; // Metres from the searched address.
+  history?: ReactNode; // The other sales of its parcel.
   onCopy: () => Promise<void>;
   onClose?: () => void; // None inside a sheet, which has its own close button.
   back?: boolean; // The detail covers the list: closing goes back to it.
@@ -213,6 +383,7 @@ export function SaleDetail({ sale, far, onCopy, onClose, back = false, onPreviou
         </table>
         {sale.units.length > 30 && <p className="mt-2 text-sm text-ink-2">30 biens affichés sur {sale.units.length}. Le fichier téléchargé les contient tous.</p>}
       </div>}
+      {history}
       <details className="mt-6 border-t border-line pt-3">
         <summary className="flex items-center gap-1.5 font-semibold"><Icon name="chevron-right" size={16} className="[details[open]_&]:rotate-90" />Toutes les informations publiées ({sale.rows.length} ligne{sale.rows.length > 1 ? "s" : ""})</summary>
         {sale.rows.slice(0, 20).map((row, index) => <dl key={index} className="mt-3 grid grid-cols-2 gap-x-6 gap-y-3 border-t border-line pt-3 sm:grid-cols-3">
@@ -231,6 +402,28 @@ export function SaleDetail({ sale, far, onCopy, onClose, back = false, onPreviou
         {" "}<button type="button" className="link" onClick={onMethod}>Comment les ventes sont reconstituées</button>
       </p>
     </article>
+  );
+}
+
+/** In place of a sale chosen on the map, while it is read; or what to do when it could not be. */
+export function SaleWaiting({ failed, onRetry, onClose, back = false }: {
+  failed: boolean;
+  onRetry: () => void;
+  onClose?: () => void; // None inside a sheet, which has its own close button.
+  back?: boolean; // The panel covers the list: closing goes back to it.
+}) {
+  return (
+    <div data-sale-waiting className="max-w-5xl">
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+        {failed
+          ? <ErrorNote className="min-w-0 flex-1"><p>Cette vente n’a pas pu être lue.</p><button type="button" className="link mt-1" onClick={onRetry}>Réessayer</button></ErrorNote>
+          : <div role="status" className="min-w-0 flex-1"><span className="sr-only">Lecture de la vente…</span><div aria-hidden="true"><div className="skeleton h-6 w-3/5" /><div className="skeleton mt-2.5 h-4 w-2/5" /></div></div>}
+        {onClose && <button type="button" onClick={onClose} className="btn no-print" data-sale-close><Icon name={back ? "arrow-left" : "x"} />{back ? "Retour à la liste" : "Fermer"}</button>}
+      </div>
+      {!failed && <div aria-hidden="true" className="mt-5 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3">
+        {Array.from({ length: 6 }, (_, index) => <div key={index}><div className="skeleton h-4 w-24" /><div className="skeleton mt-1.5 h-5 w-28" /></div>)}
+      </div>}
+    </div>
   );
 }
 

@@ -2,18 +2,19 @@
 export type YearNeeds = {
   years: string[]; // Published years, newest first.
   year: string; // Displayed year, or "all".
-  hasPlace: boolean; // The trend of a place is shown: it covers every year.
+  indicators: boolean; // The "Indicateurs" tab is shown: the only one that reads the indicators.
+  hasPlace: boolean; // The trend of a place covers every year.
   everyPlace: boolean; // The recent years were not enough to find a place.
 };
 
 export const RECENT_YEARS = 2;
 
-export function neededYears({ years, year, hasPlace, everyPlace }: YearNeeds): { kpis: string[]; places: string[] } {
-  const shown = (item: string) => year === "all" || item === year;
+export function neededYears({ years, year, indicators, hasPlace, everyPlace }: YearNeeds): { kpis: string[]; places: string[] } {
   return {
-    // A place shows its trend over every year.
-    kpis: years.filter((item) => hasPlace || shown(item)),
-    places: years.filter((item, index) => everyPlace || index < RECENT_YEARS || shown(item)),
+    // The sales and the first screen show no indicator; a place shows its trend over every year.
+    kpis: indicators ? years.filter((item) => hasPlace || year === "all" || item === year) : [],
+    // The recent lists name almost every place. Every year shown together is not a reason to read the older ones.
+    places: years.filter((item, index) => everyPlace || index < RECENT_YEARS || item === year),
   };
 }
 

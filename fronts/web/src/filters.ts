@@ -1,6 +1,6 @@
 /** Filters of the sale search: checks, query conditions and readable labels. No browser code here. */
 import { area, day, distance, money } from "./format.ts";
-import { NATURES, PROPERTY_TYPES, STREET_TYPES, nearCondition, type Conditions } from "./sales.ts";
+import { NATURES, PROPERTY_TYPES, STREET_TYPES, nearCommunes, nearCondition, type Conditions } from "./sales.ts";
 
 export type Filters = {
   from: string;
@@ -93,10 +93,85 @@ export function addressCondition(value: string, wholeStreet = false) {
   return parts.length ? `(${parts.join(" AND ")})` : "FALSE";
 }
 
+/* ---------- The sales at one address ---------- */
+
+/** Words DVF shortens inside street names. Both names are spelled out before they are compared. */
+const SPELLED = new Map([["ST", "SAINT"], ["STE", "SAINTE"], ["MAL", "MARECHAL"], ["GAL", "GENERAL"], ["GEN", "GENERAL"], ["PROF", "PROFESSEUR"], ["DR", "DOCTEUR"],
+  ["PDT", "PRESIDENT"], ["CDT", "COMMANDANT"], ["LT", "LIEUTENANT"], ["COL", "COLONEL"]]);
+const spelled = (words: string[]) => words.map((word) => SPELLED.get(word) ?? word);
+const REPEAT_LETTERS: Record<string, string> = { BIS: "B", TER: "T", QUATER: "Q" };
+/** The street types a typed word stands for: "CHEMIN" is written "CHE" or "CHEM". */
+const typesOf = (word: string) => Object.entries(STREET_TYPES).filter(([short, long]) => short === word || plainText(long) === word).map(([short]) => short);
+
+/** A row as DVF writes its address, in SQL: the number, the repeat, the street type, and the street name written plainly and spelled out. */
+export const ROW_ADDRESS = {
+  number: "TRY_CAST(no_voie AS INTEGER)",
+  repeat: "regexp_replace(upper(coalesce(btq, '')), '[^A-Z0-9]+', '', 'g')", // A few rows carry "-" or "." there: no repeat.
+  type: "upper(trim(coalesce(type_voie, '')))",
+  name: [...SPELLED].reduce((sql, [short, long]) => `regexp_replace(${sql}, '\\b${short}\\b', '${long}', 'g')`, `trim(${STREET_SQL})`),
+  cut: "length(voie) >= 26", // DVF cuts a street name at 26 characters.
+};
+
+/** One way to read a typed address: its repeat, the street types its first word stands for, and the street name without (`name`) and with (`full`) that word. */
+export type AddressReading = { repeat: string; types: string[] | null; name: string; full: string };
+
+/**
+ * What an address typed by a visitor or returned by the address service says. Null without a number or a street.
+ * "12 B rue…" names a repeat and "12 L’Hermitage" does not: a single letter after the number is read both ways.
+ */
+export function readAddress(value: string): { number: number; readings: AddressReading[] } | null {
+  const words = plainText(value).split(" ").filter(Boolean);
+  const [, digits, glued] = /^(\d+)([A-Z]*)$/.exec(words.shift() ?? "") ?? [];
+  if (!digits) return null;
+  const starts: Array<[string, string[]]> = glued ? [[REPEAT_LETTERS[glued] ?? glued, words]]
+    : REPEAT_LETTERS[words[0]] ? [[REPEAT_LETTERS[words[0]], words.slice(1)]]
+    : /^[A-Z0-9]$/.test(words[0] ?? "") && words.length > 1 ? [[words[0], words.slice(1)], ["", words]]
+    : [["", words]];
+  const readings = starts.flatMap(([repeat, rest]): AddressReading[] => {
+    if (!rest.length) return [];
+    const full = spelled(rest).join(" ");
+    // "ROND POINT" before "ROND". A street word alone is a name: "12 Cours".
+    const size = [2, 1].find((length) => rest.length > length && STREET_WORDS.has(rest.slice(0, length).join(" ")));
+    return [size ? { repeat, types: typesOf(rest.slice(0, size).join(" ")), name: spelled(rest.slice(size)).join(" "), full } : { repeat, types: null, name: full, full }];
+  });
+  return readings.length ? { number: Number(digits), readings } : null;
+}
+
+/**
+ * The rule that tells whether a row is AT a typed address, on SQL values: those of one address for the page,
+ * columns for the check that tries every address of a department. The repeat is the same; and the row is written
+ * exactly like the typed text, or its street type is the typed one (or missing) and its name is the typed name,
+ * alone or with its street word ("ALLEE DES CHENES" is sometimes a name), or the start of it when DVF cut the name.
+ */
+export function addressRuleSql(typed: { repeat: string; types: string | null; name: string; full: string }, row = ROW_ADDRESS) {
+  const named = (name: string) => `${row.name} = ${name} OR (${row.cut} AND starts_with(${name}, ${row.name}))`;
+  const typeAgrees = typed.types === null ? "" : `(${typed.types} IS NULL OR ${row.type} = '' OR list_contains(${typed.types}, ${row.type})) AND `;
+  return `(${row.repeat} = ${typed.repeat} AND (trim(${row.type} || ' ' || ${row.name}) = ${typed.full}
+    OR (${typeAgrees}(${named(typed.name)}${typed.name === typed.full ? "" : ` OR ${named(typed.full)}`}))))`;
+}
+
+const sqlText = (value: string) => `'${quoteSql(value)}'`;
+
+/**
+ * Condition on one row: it is at this address, not only in its street. By its text, in the commune `insee`; or,
+ * given the parcels around the point of the address (`nearParcels`), by its number on one of them, in a street
+ * whose name ends with the same word: the address service and DVF do not always write a street the same way.
+ * Inside a CASE, so that the names are compared for the rows of that number only.
+ */
+export function atAddressCondition(value: string, insee: string, nearParcels: string[] = [], row = ROW_ADDRESS) {
+  const typed = readAddress(value);
+  if (!typed) return "FALSE";
+  const byText = typed.readings.map((reading) => addressRuleSql({ repeat: sqlText(reading.repeat),
+    types: reading.types && `[${reading.types.map(sqlText).join(", ")}]`, name: sqlText(reading.name), full: sqlText(reading.full) }, row));
+  const lastWords = [...new Set(typed.readings.map((reading) => `(${row.repeat} = ${sqlText(reading.repeat)} AND regexp_extract(${row.name}, '[A-Z0-9]+$') = ${sqlText(reading.name.split(" ").at(-1) ?? "")})`))];
+  const byPlace = nearParcels.length ? ` OR ((${lastWords.join(" OR ")}) AND ${nearCondition(nearParcels)})` : "";
+  return `(CASE WHEN ${row.number} = ${typed.number} THEN (insee_code = ${sqlText(insee)} AND (${byText.join(" OR ")}))${byPlace} ELSE FALSE END)`;
+}
+
 /* ---------- Conditions ---------- */
 
 export type Scope = {
-  place: { insee_code: string; kind: string; section?: string } | null;
+  place: { insee_code: string; kind: string; section?: string; address?: string } | null;
   department: string; // "all" for the whole country.
   year: string; // "all" for every year.
 };
@@ -105,8 +180,10 @@ export type Scope = {
  * `sale` values are the same on every row of a sale; `row` conditions must hold on one row, and the
  * whole sale is then shown; `totals` apply to the surfaces shown in the list.
  * `nearParcels`: parcels around the chosen address. The search then follows the distance, across
- * communes, instead of the text of the address. `wholeStreet`: the distance was asked for a year
- * without positions, so the street of the address is searched, whatever the number.
+ * communes, instead of the text of the address; the sales at the address itself (`place.address`) are
+ * added, found by its text: before the first positions, their parcel may have none.
+ * `wholeStreet`: the distance was asked where no parcel has a position, so the street of the address
+ * is searched, whatever the number.
  */
 export function buildConditions(filters: Filters, scope: Scope, nearParcels: string[] | null = null, wholeStreet = false): Conditions {
   const conditions: Conditions = { sale: [], row: [], totals: [] };
@@ -118,8 +195,12 @@ export function buildConditions(filters: Filters, scope: Scope, nearParcels: str
   if (scope.department !== "all") conditions.sale.push(`code_departement = '${quoteSql(scope.department)}'`);
   // The source drops the leading zero of postcodes.
   if (filters.postalCode.trim()) conditions.row.push(`lpad(code_postal, 5, '0') = '${quoteSql(filters.postalCode.trim())}'`);
-  if (nearParcels) conditions.row.push(nearCondition(nearParcels));
-  else if (filters.address.trim()) conditions.row.push(addressCondition(filters.address, wholeStreet));
+  if (nearParcels) {
+    const atAddress = place?.address ? atAddressCondition(place.address, place.insee_code) : "FALSE";
+    conditions.row.push(atAddress === "FALSE" ? nearCondition(nearParcels) : `(${nearCondition(nearParcels)} OR ${atAddress})`);
+    const communes = atAddress === "FALSE" || !place ? [] : [place.insee_code];
+    if (nearParcels.length || communes.length) conditions.sale.push(nearCommunes(nearParcels, communes));
+  } else if (filters.address.trim()) conditions.row.push(addressCondition(filters.address, wholeStreet));
   if (filters.from && isDate(filters.from)) conditions.sale.push(`date_mutation >= DATE '${filters.from}'`);
   if (filters.to && isDate(filters.to)) conditions.sale.push(`date_mutation <= DATE '${filters.to}'`);
   if (year !== "all" && /^\d{4}$/.test(year)) conditions.sale.push(`EXTRACT(YEAR FROM date_mutation) = ${Number(year)}`);
