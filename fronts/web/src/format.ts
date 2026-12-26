@@ -54,9 +54,12 @@ export function duration({ years, months, days }: Elapsed) {
 }
 
 /** "+16 % en 1 an et 11 mois", "−4 % en 8 mois": two prices compared, never a rate per year, which DVF cannot support. */
-export function priceChange(change: Elapsed & { ratio: number }) {
+export function priceChange(change: Elapsed & { ratio: number; sameDay?: boolean }) {
   const percent = Math.round(change.ratio * 100);
-  const moved = percent === 0 ? "prix inchangé" : `${percent > 0 ? "+" : "−"}${count(Math.abs(percent))}\u00a0%`;
+  const size = percent === 0 ? "moins de 1\u00a0%" : `${count(Math.abs(percent))}\u00a0%`;
+  // Which of the two came first is not published: a gap, not a rise or a fall.
+  if (change.sameDay) return change.ratio === 0 ? "même prix le même jour" : `écart de ${size} le même jour`;
+  const moved = change.ratio === 0 ? "prix inchangé" : percent === 0 ? `écart de ${size}` : `${percent > 0 ? "+" : "−"}${size}`;
   return `${moved} en ${duration(change)}`;
 }
 

@@ -79,8 +79,10 @@ first positions (July 2021) is placed by its parcel. The history of a parcel rea
 years when a sale is opened, that of an address when the visitor asks for it. The search engine
 starts at the first character typed, and the indicators are read by the "Indicateurs" tab only.
 
-DVF_EXPLORER-049 is to show the first sales before every year is read, DVF_EXPLORER-041 to make the
-files lighter. The mount keeps at most 512 MB of site files: about nine departments read over every
+With every year and the most recent sales first, the page shows its first sales before the older
+years are read (DVF_EXPLORER-049). Bordeaux, first visit, on the development machine: first sales
+after 4.6 s and the complete search after 7.5 s at 100 Mbit/s, 16 s and 29 s at 20 Mbit/s. The bytes
+read are the same. DVF_EXPLORER-041 is to make the files lighter. The mount keeps at most 512 MB of site files: about nine departments read over every
 year.
 
 The eleven older lists of places (25.1 MB) are read in two cases: the place of a link is in none

@@ -82,7 +82,7 @@ let department = ""; // The only one kept: its files weigh tens of megabytes.
 let turn = 0; // Changes with the department: what was being read for the one before is given up.
 let emptied: Promise<void> = Promise.resolve(); // The files of the department before leave first.
 let running = 0;
-const waiting: Array<() => void> = [];
+const waiting: Array<{ path: string; start: () => void }> = [];
 
 /** The engine that held the files is gone: what was being read for it is given up, and the next search reads them again. */
 function forgetFiles() {
@@ -101,7 +101,7 @@ function readFile(path: string) {
   const reading = (async () => {
     await emptied;
     if (running < DOWNLOADS) running += 1;
-    else await new Promise<void>((resolve) => waiting.push(resolve)); // Takes the place of the download that ends.
+    else await new Promise<void>((start) => waiting.push({ path, start })); // Takes the place of the download that ends.
     try {
       current();
       // The browser asks whether its copy is still the published one: a file read again after a reload is not downloaded again.
@@ -115,7 +115,7 @@ function readFile(path: string) {
       held.add(path);
     } finally {
       const next = waiting.shift();
-      if (next) next();
+      if (next) next.start();
       else running -= 1;
     }
   })();
@@ -147,6 +147,9 @@ export async function loadFiles(code: string, paths: string[], onProgress?: (don
     })().catch(() => undefined); // A file that stays is memory lost, not a wrong answer.
   }
   const missing = paths.filter((path) => !held.has(path));
+  // What is asked now goes before what still waits for an earlier choice, in the order asked.
+  const rank = new Map(paths.map((path, index) => [path, index]));
+  waiting.sort((left, right) => (rank.get(left.path) ?? paths.length) - (rank.get(right.path) ?? paths.length));
   let done = paths.length - missing.length;
   if (missing.length) onProgress?.(done, paths.length);
   let over = false; // After a failure, the files still on their way must not bring "reading" back over the error.

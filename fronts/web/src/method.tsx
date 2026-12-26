@@ -72,9 +72,11 @@ export function Method({ open, onClose, wide, years, published, since, coverage 
           jamais un taux par an.
         </p>
         <p>
-          Aucune évolution n’est affichée pour un échange, une expropriation, un prix non publié, deux ventes du même jour,
-          une vente en l’état futur d’achèvement, ni pour une vente de plus de cinq lots, dont seuls les cinq premiers sont
-          publiés.
+          Toute vente dont le prix est publié entre dans cette comparaison, même à un euro. Un échange ou une expropriation
+          n’a pourtant pas un prix de marché, et un lot vendu sur plan (VEFA) pouvait être un autre bien avant le chantier :
+          la nature d’une telle vente est écrite à côté de l’évolution qui en part. Entre deux ventes du même jour, DVF ne dit pas laquelle est la
+          première : le site donne leur écart, calculé depuis le prix le plus bas, sans dire hausse ou baisse. Au-delà de cinq lots, DVF ne publie que les cinq
+          premiers : le bien est reconnu à ces cinq lots et au nombre total de lots.
         </p>
         <p>
           DVF ne dit pas si des travaux ont été faits entre deux ventes, si une vente ne portait que sur une part du bien, ni

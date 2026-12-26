@@ -1,8 +1,8 @@
 /** Sales as a list, as a table, and one sale in detail. */
 import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { COLUMNS, GROUPS, fieldText } from "./columns.ts";
-import { NONE, area, count, day, distance, money, plural, priceChange } from "./format.ts";
-import { mainParcelName, priceChanges, propertyBasis, sameProperty } from "./history.ts";
+import { NONE, area, count, day, distance, money, plural } from "./format.ts";
+import { changeText, mainParcelName, priceChanges, propertyBasis, sameProperty } from "./history.ts";
 import { hoverSale } from "./hover.ts";
 import { Icon, type IconName } from "./icons.tsx";
 import { SALE_FIELD_LABELS, natureLabel, saleKind, type Kind, type Sale, type Sort } from "./sales.ts";
@@ -236,7 +236,7 @@ export function ParcelSales({ sale, history, since, onOpen, onRetry }: {
                     <td className="whitespace-nowrap">{current ? <><span className="num">{day(item.date)}</span> <span className="text-sm text-ink-2">cette vente</span></> : dateOf(item)}</td>
                     {natures && <td>{natureLabel(item.nature) || NONE}</td>}
                     <td className="num font-semibold">{item.price === null ? "Non publié" : money(item.price)}</td>
-                    <td className="whitespace-nowrap">{change ? priceChange(change) : NONE}</td>
+                    <td className="whitespace-nowrap">{change ? changeText(change) : NONE}</td>
                   </tr>;
                 })}</tbody>
               </table>
@@ -306,10 +306,12 @@ export function AddressSales({ history, since, selected, onOpen, onShow, onRetry
                 <button type="button" data-related={sale.key} data-open aria-current={sale.key === selected ? "true" : undefined} onClick={() => onOpen(sale)}
                   className={`related-row ${sale.key === selected ? "is-open" : ""}`} {...hover(sale)}>
                   <span className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
-                    <span className="flex min-w-0 flex-wrap items-center gap-x-2"><span className="num">{day(sale.date)}</span><KindLabel sale={sale} />{sale.surface !== null && <span className="num text-ink-2">{area(sale.surface)}</span>}</span>
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2"><span className="num">{day(sale.date)}</span><KindLabel sale={sale} />{sale.surface !== null && <span className="num text-ink-2">{area(sale.surface)}</span>}
+                      {/* An exchange or a sale off plan is not a price like the others: said beside it, since a change may start from it. */}
+                      {sale.nature && sale.nature !== "Vente" && <span className="text-sm text-ink-2" data-nature>{natureLabel(sale.nature)}</span>}</span>
                     <span className="num ml-auto"><span className="font-semibold">{sale.price === null ? "Prix non publié" : money(sale.price)}</span>{sale.pricePerM2 !== null && <span className="text-ink-2">, {money(sale.pricePerM2)}/m²</span>}</span>
                   </span>
-                  {change && <span className="num mt-0.5 block text-right text-sm text-ink-2" data-change>{priceChange(change)}</span>}
+                  {change && <span className="num mt-0.5 block text-right text-sm text-ink-2" data-change>{changeText(change)}</span>}
                 </button>
               </li>;
             })}

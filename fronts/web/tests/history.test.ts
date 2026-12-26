@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { duration, elapsed, priceChange } from "../src/format.ts";
-import { comparable, lotsOn, mainParcel, mainParcelName, priceChanges, propertyBasis, propertyId, sameProperty } from "../src/history.ts";
+import { changeText, comparable, lotsOn, mainParcel, mainParcelName, priceChanges, propertyBasis, propertyId, sameProperty } from "../src/history.ts";
 import { buildSale, parcelKey, type Row, type Sale } from "../src/sales.ts";
 
 const base: Row = {
@@ -54,8 +54,7 @@ test("a flat is recognised by its parcels and its lots", () => {
   assert.equal(propertyBasis(one), "Mêmes lots sur les mêmes parcelles.");
 });
 
-test("no identity where DVF does not say enough: more than five lots, lots missing on a row, land alone, several buildings, no surface", () => {
-  assert.equal(propertyId(sold("2024-03-01", 900000, [flat("1", { nombre_lots: 6 })])), null, "the sixth lot is not published");
+test("no identity where DVF does not say enough: lots missing on a row, land alone, several buildings, no surface", () => {
   assert.equal(propertyId(sold("2024-03-01", 200000, [flat("2"), flat("3", { lot_1: null })])), null, "a row without lot beside rows with lots");
   assert.equal(propertyId(sold("2024-03-01", 200000, [flat("2"), land()])), null, "a flat and land");
   assert.equal(propertyId(sold("2024-03-01", 50000, [land()])), null, "land alone");
@@ -64,6 +63,17 @@ test("no identity where DVF does not say enough: more than five lots, lots missi
   assert.equal(propertyId(sold("2024-03-01", 500000, [house({ surface_reelle_bati: 0 })])), null, "no surface");
   assert.equal(propertyId(sold("2024-03-01", 500000, [house({ section: null })])), null, "no parcel");
   assert.equal(propertyId(sold("2024-03-01", 5000, [{ ...base, type_local: "Dépendance", nombre_lots: 0 }])), null, "an outbuilding alone, without a lot");
+});
+
+test("beyond five lots, the property is recognised by the five published and by their number", () => {
+  const many = (total: number, last = "5") => [flat("1", { nombre_lots: total, lot_2: "2", lot_3: "3", lot_4: "4", lot_5: last })];
+  const sale = sold("2024-03-01", 900000, many(8));
+  assert.equal(propertyId(sale), propertyId(sold("2019-03-01", 700000, many(8))));
+  assert.notEqual(propertyId(sale), propertyId(sold("2019-03-01", 700000, many(9))), "one more lot: another property");
+  assert.notEqual(propertyId(sale), propertyId(sold("2019-03-01", 700000, many(5))), "exactly the five published");
+  assert.notEqual(propertyId(sale), propertyId(sold("2019-03-01", 700000, many(8, "6"))));
+  assert.match(propertyBasis(sale), /DVF ne publie pas les suivants/);
+  assert.equal(propertyBasis(sold("2024-03-01", 900000, many(5))), "Mêmes lots sur les mêmes parcelles.");
 });
 
 test("a house is recognised by its parcels, its type and its surface", () => {
@@ -77,15 +87,15 @@ test("a house is recognised by its parcels, its type and its surface", () => {
   assert.equal(propertyBasis(first), "Mêmes parcelles, même type de bien et même surface.");
 });
 
-test("a price can be compared when it is published, above zero, and neither an exchange nor an expropriation", () => {
+test("a price can be compared when it is published and above zero, whatever the nature", () => {
   assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")])), true);
   assert.equal(comparable(sold("2024-03-01", null, [flat("2")])), false);
   assert.equal(comparable(sold("2024-03-01", 0, [flat("2")])), false);
   assert.equal(comparable(sold("2024-03-01", 1, [flat("2")])), true, "a low price is a real one");
-  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Echange")), false);
-  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Expropriation")), false);
+  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Echange")), true);
+  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Expropriation")), true);
   assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Adjudication")), true);
-  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Vente en l'état futur d'achèvement")), true, "a sale off plan is a price to compare with, later");
+  assert.equal(comparable(sold("2024-03-01", 163000, [flat("2")], "Vente en l'état futur d'achèvement")), true);
 });
 
 const changesOf = (sales: Sale[]) => Object.fromEntries([...priceChanges(sales)].map(([key, change]) => [key, [change.from.key, Math.round(change.ratio * 1000) / 1000, change.years, change.months, change.days]]));
@@ -107,33 +117,40 @@ test("a sale is compared with the sale of the same property before it", () => {
   assert.deepEqual(changesOf([sold("2024-03-01", 500000, [land()]), sold("2020-03-01", 400000, [land()])]), {}, "not recognised: no change");
 });
 
-test("an exchange, an expropriation or a missing price in the middle is stepped over, and gets no change itself", () => {
+test("a sale without a price is stepped over; an exchange, an expropriation and a sale off plan count like the others", () => {
   const first = sold("2016-03-01", 100000, [flat("2")]);
   const last = sold("2024-03-01", 150000, [flat("2")]);
-  for (const middle of [sold("2020-03-01", 20000, [flat("2")], "Echange"), sold("2020-03-01", 20000, [flat("2")], "Expropriation"), sold("2020-03-01", null, [flat("2")]), sold("2020-03-01", 0, [flat("2")])]) {
-    assert.deepEqual(changesOf([first, middle, last]), { "2024-03-01/150000": ["2016-03-01/100000", 0.5, 8, 0, 0] }, middle.nature + middle.price);
+  for (const price of [null, 0]) {
+    assert.deepEqual(changesOf([first, sold("2020-03-01", price, [flat("2")]), last]), { "2024-03-01/150000": ["2016-03-01/100000", 0.5, 8, 0, 0] }, String(price));
   }
-  assert.deepEqual(changesOf([sold("2020-03-01", 20000, [flat("2")], "Echange"), last]), {}, "nothing comparable before");
+  for (const nature of ["Echange", "Expropriation", "Vente en l'état futur d'achèvement"]) {
+    assert.deepEqual(changesOf([first, sold("2020-03-01", 20000, [flat("2")], nature), last]),
+      { "2020-03-01/20000": ["2016-03-01/100000", -0.8, 4, 0, 0], "2024-03-01/150000": ["2020-03-01/20000", 6.5, 4, 0, 0] }, nature);
+  }
+  const exchange = sold("2020-03-01", 20000, [flat("2")], "Echange");
+  assert.equal(plain(changeText(priceChanges([exchange, last]).get(last.key)!)), "+650 % en 4 ans (depuis 20 000 €, Échange)");
+  assert.deepEqual(changesOf([sold("2020-03-01", 1, [flat("2")]), last]), { "2024-03-01/150000": ["2020-03-01/1", 149999, 4, 0, 0] }, "one euro is a price");
 });
 
-test("no change between two sales of the same day", () => {
+test("two sales of the same day: their gap, without saying which came first", () => {
   const first = sold("2020-03-01", 100000, [flat("2")]);
-  const morning = sold("2024-03-01", 150000, [flat("2")]);
-  const evening = sold("2024-03-01", 180000, [flat("2")]);
-  // The first of the day is compared with the sale before; the second has the first of the day before it, and gets nothing.
-  assert.deepEqual(changesOf([first, morning, evening]), { "2024-03-01/150000": ["2020-03-01/100000", 0.5, 4, 0, 0] });
-  assert.deepEqual(changesOf([morning, evening]), {});
-  const later = sold("2025-03-01", 200000, [flat("2")]);
-  assert.deepEqual(changesOf([morning, evening, later])["2025-03-01/200000"], ["2024-03-01/180000", 0.111, 1, 0, 0], "the next sale is compared with the last of that day");
-});
-
-test("off-plan sales: no change towards one, a change from one, and none at all where lots were sold off plan twice", () => {
-  const vefa = "Vente en l'état futur d'achèvement";
-  const before = sold("2015-03-01", 50000, [flat("2")]);
-  const offPlan = sold("2019-03-01", 200000, [flat("2")], vefa);
-  const resale = sold("2024-09-01", 230000, [flat("2")]);
-  assert.deepEqual(changesOf([before, offPlan, resale]), { "2024-09-01/230000": ["2019-03-01/200000", 0.15, 5, 6, 0] }, "what was sold before the off-plan sale was not that flat");
-  assert.deepEqual(changesOf([offPlan, sold("2019-06-01", 210000, [flat("2")], vefa), resale]), {}, "two off-plan sales of the same lot: the numbers were given again");
+  const one = sold("2024-03-01", 150000, [flat("2")]);
+  const other = sold("2024-03-01", 180000, [flat("2")]);
+  const changes = priceChanges([first, one, other]);
+  assert.deepEqual([...changes.values()].map((change) => [Math.round(change.ratio * 100), change.sameDay]), [[50, false], [20, true]]);
+  assert.equal(plain(priceChange(changes.get(other.key)!)), "écart de 20 % le même jour");
+  // Whatever the keys, the gap is the same, and with the higher price.
+  const swapped = [{ ...one, key: "b" }, { ...other, key: "a" }];
+  assert.equal(plain(priceChange(priceChanges(swapped).get("a")!)), "écart de 20 % le même jour");
+  // The sales around that day do not depend on the keys either, and the next one names the price it starts from.
+  const later = sold("2025-03-01", 198000, [flat("2")]);
+  for (const day of [[one, other], swapped]) {
+    const around = priceChanges([first, ...day, later]);
+    assert.equal(plain(changeText(around.get(day[0].key)!)), "+50 % en 4 ans");
+    assert.equal(plain(changeText(around.get(later.key)!)), "+10 % en 1 an (depuis 180 000 €)");
+  }
+  assert.equal(plain(priceChange({ ratio: 0.002, sameDay: true, years: 0, months: 0, days: 0 })), "écart de moins de 1 % le même jour");
+  assert.equal(priceChange({ ratio: 0, sameDay: true, years: 0, months: 0, days: 0 }), "même prix le même jour");
 });
 
 test("the sales of the same property, the oldest first, the open one among them", () => {
@@ -182,8 +199,9 @@ test("time and changes are written in plain French, singular and plural right", 
   const change = (ratio: number, years: number, months: number, days = 0) => priceChange({ ratio, years, months, days });
   assert.equal(plain(change(0.164, 1, 11)), "+16 % en 1 an et 11 mois");
   assert.equal(plain(change(-0.04, 0, 8)), "−4 % en 8 mois");
-  assert.equal(plain(change(0.004, 2, 0)), "prix inchangé en 2 ans");
-  assert.equal(plain(change(-0.004, 2, 0)), "prix inchangé en 2 ans");
+  assert.equal(plain(change(0, 2, 0)), "prix inchangé en 2 ans");
+  assert.equal(plain(change(0.004, 2, 0)), "écart de moins de 1 % en 2 ans");
+  assert.equal(plain(change(-0.004, 2, 0)), "écart de moins de 1 % en 2 ans");
   assert.equal(plain(change(12.5, 10, 0)), "+1 250 % en 10 ans");
   assert.equal(plain(change(0.25, 0, 0, 12)), "+25 % en 12 jours");
   // The same no-break spaces as the other figures of the page, and the minus sign of typography.
