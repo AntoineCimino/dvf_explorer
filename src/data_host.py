@@ -23,6 +23,7 @@ from src.receipt import RunReceipt
 USER_AGENT = "dvf-explorer/0.1 (data host client)"
 UPLOAD_ATTEMPTS = 5
 UPLOAD_BACKOFF_SECONDS = 5.0
+IN_PLACE = r"(kpis|search)/(\d{4}|places|departments/[0-9A-Z]{2,3})\.json\.gz"
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
@@ -188,6 +189,11 @@ def download_export(site_url: str, relative: str, target: Path) -> None:
     _download_object(site_url, relative, target)
 
 
+def publish_file(site_url: str, relative: str, source: Path, token: str) -> bool:
+    """Send one file unless the host already holds the same bytes. The manifest is not concerned."""
+    return _upload_unless_published(site_url, _safe_relative(relative), source, token)
+
+
 def _content_type(path: Path) -> tuple[str, str | None]:
     if path.suffix == ".parquet":
         return "application/vnd.apache.parquet", None
@@ -310,9 +316,9 @@ def upload_exports(
             files.append(candidate)
     files.sort(key=lambda path: (path.name == "manifest.json", path.as_posix()))
     manifest_files = [path for path in files if path.name == "manifest.json"]
-    # kpis/<year> and search/<year> are overwritten in place, so they go live at once:
+    # Indicators and lists of places are overwritten in place, so they go live at once:
     # send them last, next to the manifest, once everything else has succeeded.
-    in_place = [path for path in files if re.fullmatch(r"(kpis|search)/\d{4}\.json\.gz", path.relative_to(root).as_posix())]
+    in_place = [path for path in files if re.fullmatch(IN_PLACE, path.relative_to(root).as_posix())]
     data_files = [path for path in files if path not in {*manifest_files, *in_place}]
     lock = Lock()
     counts = {True: 0, False: 0}
@@ -323,16 +329,18 @@ def upload_exports(
             counts[uploaded] += 1
             run.add(**{"files_uploaded" if uploaded else "files_skipped": 1})
 
-    pool = ThreadPoolExecutor(max_workers=4)
-    try:
-        for future in [pool.submit(send, path) for path in data_files]:
-            future.result()
-    finally:
-        pool.shutdown(cancel_futures=True)
+    def send_all(paths: list[Path]) -> None:
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            for future in [pool.submit(send, path) for path in paths]:
+                future.result()
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+    send_all(data_files)
     if before_manifest:
         before_manifest()
-    for path in in_place:
-        send(path)
+    send_all(in_place)
     for path in manifest_files:
         _upload_one(site_url, path.relative_to(root).as_posix(), path, token)
         run.add(files_uploaded=1)

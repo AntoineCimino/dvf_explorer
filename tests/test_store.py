@@ -75,7 +75,8 @@ def relay(monkeypatch):
 MANIFEST = {
     "contract_version": "1.0", "generated_at": "x", "years": ["2024"], "kpis": "kpis/index-1.json",
     "search_index": "search/index-1.json", "kpi_files": {"2024": "kpis/2024.json.gz"},
-    "search_files": {"2024": "search/2024.json.gz"}, "departments": {"75": {"details": {"2024": "details/2024/version=1/75.parquet"}}},
+    "search_files": {"2024": "search/2024.json.gz"}, "places": "search/places.json.gz",
+    "trends": {"75": "kpis/departments/75.json.gz"}, "departments": {"75": {"details": {"2024": "details/2024/version=1/75.parquet"}}},
     "snapshots": {"2024": {"version": 1, "source_name": "v.txt", "source_sha256": "s", "source_url": "https://u",
                            "raw_source": "sources/2024/version=1/v.txt.gz", "details": {"75": "details/2024/version=1/75.parquet"}}},
     "snapshot_history": {"2024": [{"version": 1, "raw_source": "sources/2024/version=1/v.txt.gz",
@@ -105,7 +106,8 @@ def test_unknown_or_unsafe_paths_are_refused(relative):
 def test_site_manifest_reveals_no_source_file():
     text = json.dumps(store.site_manifest(MANIFEST))
     assert not [word for word in ("sources/", "raw_source", "source_path", "sha256", "history", "https://u", "future") if word in text]
-    assert "details/2024/version=1/75.parquet" in text
+    # Named one by one: without them the page has neither places nor trends.
+    assert not [name for name in ("details/2024/version=1/75.parquet", "search/places.json.gz", "kpis/departments/75.json.gz") if name not in text]
 
 
 def test_upload_is_verified_renamed_and_readable(relay, tmp_path):
@@ -208,3 +210,29 @@ def test_site_manifest_left_ahead_by_a_kill_is_restored(relay, tmp_path):
     assert store.repair_site_manifest(relay.url, MANIFEST, tmp_path) is True
     assert json.loads(relay.files["site/manifest.json"]) == store.site_manifest(MANIFEST)
     assert store.repair_site_manifest(relay.url, MANIFEST, tmp_path) is False
+
+
+def test_a_rewrite_killed_between_delete_and_rename_is_put_back(relay, world, monkeypatch, tmp_path):  # noqa: F811
+    from src import main as cli
+    from tests.test_places import former_layout
+    for module, name in ((cli, "read_manifest"), (data_host, "read_manifest"), (data_host, "_upload_one"),
+                         (data_host, "_remote_md5"), (data_host, "_download_object")):
+        monkeypatch.setattr(module, name, REAL[name])
+    assert cli.main(["weekly", "--site-url", relay.url, "--state-dir", str(world.state), "--prune-published"]) == 0
+    lost, other = (f"site/details/{year}/version=1/75.parquet" for year in (2024, 2023))
+    local = tmp_path / "former.parquet"
+    local.write_bytes(relay.files[other])
+    former_layout(local)
+    relay.files[other] = former = local.read_bytes()
+    relay.files["site/details/2024/version=1/.75.parquet.upload"] = kept = relay.files.pop(lost)
+    command = ["rebuild-site-files", "--site-url", relay.url, "--exports", str(tmp_path / "work")]
+    assert cli.main([*command, "--year", "2024"]) == 0  # Only this year, and the manifest is left alone.
+    assert relay.files[lost] == kept and relay.files[other] == former
+    assert cli.main(command) == 0
+    assert relay.files[lost] == kept and len(relay.files[other]) and relay.files[other] != former
+    assert not [path for path in relay.files if path.endswith(".upload")]
+    # A file cut while it was sent is not taken for a good one.
+    relay.files["site/details/2024/version=1/.75.parquet.upload"] = relay.files.pop(lost)[:200]
+    with pytest.raises(Exception, match="(?i)parquet"):
+        cli.main(command)
+    assert lost not in relay.files

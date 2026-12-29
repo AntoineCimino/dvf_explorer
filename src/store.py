@@ -64,7 +64,7 @@ def site_manifest(manifest: dict) -> dict:
         return {name: entry[name] for name in names if name in entry}
 
     public = pick(manifest, "contract_version", "generated_at", "years", "kpis", "search_index",
-                  "kpi_files", "search_files")
+                  "kpi_files", "search_files", "places", "trends")
     public["departments"] = {code: pick(entry, "details") for code, entry in manifest.get("departments", {}).items()}
     for name in ("source", "geography_source"):
         if name in manifest:
@@ -185,6 +185,27 @@ def download(store_url: str, relative: str, target: Path) -> None:
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def recover(store_url: str, relative: str, target: Path) -> bool:
+    """Fetch what a run killed while replacing a file left behind: the old file is gone, the new one not renamed.
+
+    False when the file is in place, or when nothing was left. The caller checks the content and sends it again.
+    """
+    if remote_md5(store_url, relative) is not None:
+        return False
+    path = PurePosixPath(location(relative))
+    left = path.with_name(f".{path.name}.upload").as_posix()
+    if _retry(lambda: _md5(store_url, left), left) is None:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    def fetch():
+        with _open(store_url, "GET", left) as response, target.open("wb") as output:
+            for chunk in _chunks(response):
+                output.write(chunk)
+    _retry(fetch, left)
+    return True
 
 
 def _make_folders(store_url: str, path: str) -> None:

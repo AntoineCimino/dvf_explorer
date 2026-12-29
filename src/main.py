@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
+from threading import Lock
 import re
 import shutil
 import signal
@@ -21,6 +23,7 @@ from src.data_host import (
     check_manifest_preserved,
     download_export,
     fetch_manifest,
+    publish_file,
     read_manifest,
     restore_snapshot_year,
     upload_exports,
@@ -28,7 +31,7 @@ from src.data_host import (
 from src.audit import audit_snapshot, write_audit
 from src.datagouv import DATASET_API, discover_publications, download_publication
 from src.diff import compare_snapshot_files
-from src.exports import configure_connection, generate_year_exports, publish_raw_source, record_snapshot_source, write_indicators
+from src.exports import configure_connection, generate_year_exports, publish_raw_source, record_snapshot_source, rewrite_sale_file, write_indicators
 from src.geography import (
     GEOGRAPHY_DATASET_API,
     GEOGRAPHY_DATASET_URL,
@@ -38,6 +41,7 @@ from src.geography import (
 )
 from src.import_archive import collect_sources
 from src import store
+from src.places import is_yearly, write_place_files
 from src.parse import create_view, parse_file
 from src.receipt import RunReceipt
 from src.sources import (
@@ -238,6 +242,63 @@ def _command_rebuild_indicators(args) -> int:
     return 0
 
 
+def _command_rebuild_site_files(args) -> int:
+    """Rewrite the published department files in the current layout, then the files that cover every year.
+
+    Rows do not change, so versions do not either. A file already rewritten is skipped: a stopped run
+    is simply started again.
+    """
+    published = fetch_manifest(args.site_url, args.exports)
+    if not published:
+        raise RuntimeError("The data host has no manifest")
+    token = os.environ.get("DVF_UPLOAD_TOKEN", "")
+    years = [str(args.year)] if args.year else sorted(published["snapshots"], reverse=True)
+    before = after = 0
+    one_at_a_time = Lock()
+    for year in years:
+        rewritten = 0
+        with tempfile.TemporaryDirectory(prefix="dvf-export-rewrite-", dir=args.exports) as folder:
+            def rewrite(relative: str) -> tuple[int, int] | None:
+                work = Path(folder) / Path(relative).stem
+                source, target = work / "published.parquet", work / "rewritten.parquet"
+                try:
+                    if store.is_store(args.site_url) and store.recover(args.site_url, relative, target):
+                        # A stopped run left this one aside, already rewritten: a cut file cannot be read, and stops here.
+                        duckdb.connect().execute("SELECT count(*) FROM read_parquet(?)", [str(target)]).fetchone()
+                        print(f"{relative}: put back after an interrupted run.", flush=True)
+                        if not args.no_publish:
+                            publish_file(args.site_url, relative, target, token)
+                        return target.stat().st_size, target.stat().st_size
+                    download_export(args.site_url, relative, source)
+                    with one_at_a_time:  # The transfers run together, not the queries: their memory would add up.
+                        if not rewrite_sale_file(source, target):
+                            return None
+                    if not args.no_publish:
+                        publish_file(args.site_url, relative, target, token)
+                    return source.stat().st_size, target.stat().st_size
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                try:
+                    for sizes in pool.map(rewrite, published["snapshots"][year]["details"].values()):
+                        if sizes:
+                            rewritten += 1
+                            before, after = before + sizes[0], after + sizes[1]
+                except BaseException:
+                    pool.shutdown(cancel_futures=True)
+                    raise
+        print(f"{year}: {rewritten} department files rewritten.", flush=True)
+    print(f"Sale files: {before / 1e6:.1f} MB before, {after / 1e6:.1f} MB after.")
+    if args.no_publish or args.year:
+        return 0
+    manifest = json.loads(json.dumps(published))
+    manifest["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    (args.exports / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _publish(args, RunReceipt(), published, [], every_year=True)
+    return 0
+
+
 def _add_history_export(history_root: Path, exports_root: Path, year: int, old_version: int, new_version: int) -> str | None:
     history_file = Path(history_root) / f"millesime={year}" / f"versions={old_version}-{new_version}" / "row_history.parquet"
     if not history_file.exists():
@@ -324,9 +385,25 @@ def _history_counts(history_file: Path) -> dict[str, int]:
         connection.close()
 
 
-def _publish(args, run: RunReceipt, published: dict | None, paths: list[str]) -> dict:
+def _write_every_year(args, manifest: dict, paths: list[str]) -> list[str]:
+    """Rebuild the files that cover every year from the yearly ones: those just written, and those of the host."""
+    with tempfile.TemporaryDirectory(prefix="dvf-export-places-", dir=args.exports) as folder:
+        def fetch(relative: str) -> Path:
+            if relative in paths:
+                return args.exports / relative
+            target = Path(folder) / relative
+            download_export(args.site_url, relative, target)
+            return target
+        written = write_place_files(manifest, args.exports, fetch)
+    (args.exports / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return written
+
+
+def _publish(args, run: RunReceipt, published: dict | None, paths: list[str], *, every_year: bool = False) -> dict:
     """Upload these exports, manifest last, and return the newly published manifest."""
     manifest = json.loads((args.exports / "manifest.json").read_text(encoding="utf-8"))
+    if every_year or any(is_yearly(path) for path in paths):
+        paths = [*paths, *_write_every_year(args, manifest, paths)]
     check_manifest_preserved(published, manifest)
 
     def confirm_unchanged() -> None:
@@ -756,6 +833,14 @@ def main(argv=None):
     indicators.add_argument("--site-url", default=os.environ.get("DVF_SITE_URL", ""), required=not bool(os.environ.get("DVF_SITE_URL")))
     indicators.add_argument("--exports", type=Path, default=Path("exports"))
     indicators.set_defaults(func=_command_rebuild_indicators, prune_published=False)
+
+    rewrite = commands.add_parser("rebuild-site-files", help="rewrite the published department files in the current layout")
+    rewrite.add_argument("--site-url", default=os.environ.get("DVF_SITE_URL", ""), required=not bool(os.environ.get("DVF_SITE_URL")))
+    rewrite.add_argument("--exports", type=Path, default=Path("exports"))
+    rewrite.add_argument("--year", type=int, help="only the department files of this year")
+    rewrite.add_argument("--workers", type=int, default=3)
+    rewrite.add_argument("--no-publish", action="store_true", help="rewrite and compare every file without sending any")
+    rewrite.set_defaults(func=_command_rebuild_site_files, prune_published=False)
 
     sync = commands.add_parser("sync", help="discover every current DVF publication and refresh changed millésimes")
     sync.add_argument("--dataset-api", default=DATASET_API)

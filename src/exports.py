@@ -104,10 +104,50 @@ def _copy_parquet(connection: duckdb.DuckDBPyConnection, query: str, target: Pat
     temporary.unlink(missing_ok=True)
     escaped = temporary.resolve().as_posix().replace("'", "''")
     connection.execute(
-        f"COPY ({query}) TO '{escaped}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)",
+        f"COPY ({query}) TO '{escaped}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 15, ROW_GROUP_SIZE 100000)",
         parameters,
     )
     temporary.replace(target)
+
+
+# Rows of one parcel together: similar values follow each other, and the files are a quarter lighter.
+_FIRST_IN_ORDER = ("insee_code", "prefixe_section", "section", "no_plan", "date_mutation", "nature_mutation", "valeur_fonciere")
+_SALE_ORDER = ", ".join(f'"{column}"' for column in (
+    *_FIRST_IN_ORDER, *(column for column in CANONICAL_COLUMNS if column not in _FIRST_IN_ORDER)))
+
+
+def sale_file_query(rows: str) -> str:
+    """The rows of a department file, as the page reads them, from ``rows``: a table with an optional filter."""
+    projection = ", ".join(f'"{column}"' for column in CANONICAL_COLUMNS)
+    return (
+        f"SELECT {projection}, CAST(NULL AS VARCHAR) AS status, CAST(NULL AS VARCHAR) AS flag, "
+        f"CAST(NULL AS DOUBLE) AS latitude, CAST(NULL AS DOUBLE) AS longitude FROM {rows} ORDER BY {_SALE_ORDER}"
+    )
+
+
+def rewrite_sale_file(source: Path, target: Path) -> bool:
+    """Write a published department file in the current layout. False when it already is.
+
+    The rows are compared one by one with those of the source before the file is kept.
+    """
+    connection = duckdb.connect()
+    try:
+        configure_connection(connection, Path(target).parent / "spill")
+        columns = [row[0] for row in connection.execute("DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false)", [str(source)]).fetchall()]
+        if "mutation_key" not in columns:
+            return False
+        if missing := set(CANONICAL_COLUMNS) - set(columns):
+            raise ValueError(f"{Path(source).name} lacks {sorted(missing)}")
+        _copy_parquet(connection, sale_file_query("read_parquet(?, hive_partitioning=false)"), target, [str(source)])
+        kept = "SELECT * EXCLUDE (mutation_key) FROM read_parquet(?, hive_partitioning=false)"
+        written = "SELECT * FROM read_parquet(?, hive_partitioning=false)"
+        for left, right, files in ((kept, written, [source, target]), (written, kept, [target, source])):
+            if connection.execute(f"SELECT count(*) FROM (({left}) EXCEPT ALL ({right}))", [str(path) for path in files]).fetchone()[0]:
+                Path(target).unlink()
+                raise ValueError(f"{Path(source).name}: the rewritten rows differ from the published ones")
+        return True
+    finally:
+        connection.close()
 
 
 def configure_connection(connection: duckdb.DuckDBPyConnection, spill_dir: Path) -> None:
@@ -220,24 +260,6 @@ def generate_year_exports(
         shutil.rmtree(temporary_name, ignore_errors=True)
         raise ValueError(f"Cannot build mutation keys: {missing_keys} rows lack required fields")
 
-    def normalized_text(column: str) -> str:
-        value = (
-            f"lower(regexp_replace(nfc_normalize(trim(coalesce(CAST({column} AS VARCHAR), ''))), "
-            "'\\s+', ' ', 'g'))"
-        )
-        decimal = f"try_cast(replace({value}, ',', '.') AS DECIMAL(38,10))"
-        decimal_text = f"regexp_replace(regexp_replace(CAST({decimal} AS VARCHAR), '0+$', ''), '\\.$', '')"
-        return (
-            f"CASE WHEN regexp_full_match({value}, '-?[0-9]+([,.][0-9]+)?') "
-            f"THEN {decimal_text} ELSE {value} END"
-        )
-
-    key_columns = ("date_mutation", "insee_code", "no_disposition", "code_departement",
-                   "prefixe_section", "section", "no_plan")
-    key_payload = "to_json([" + ", ".join(
-        normalized_text(f'"{column}"') for column in key_columns
-    ) + "])"
-    projection = ", ".join(f'"{column}"' for column in CANONICAL_COLUMNS)
     base_filter = "CAST(millesime AS INTEGER) = ? AND code_departement IS NOT NULL"
     result: dict[str, Any] = {"year": str(year), "details": {}, "files": []}
     try:
@@ -249,12 +271,7 @@ def generate_year_exports(
             safe_dept = "".join(char if char.isalnum() or char in "-_" else "_" for char in str(department))
             relative = f"details/{year}/version={version}/{safe_dept}.parquet"
             target = exports_root / relative
-            query = (
-                f"SELECT {projection}, sha256({key_payload}) AS mutation_key, "
-                "CAST(NULL AS VARCHAR) AS status, CAST(NULL AS VARCHAR) AS flag, "
-                "CAST(NULL AS DOUBLE) AS latitude, CAST(NULL AS DOUBLE) AS longitude "
-                f"FROM dvf_snapshots WHERE {base_filter} AND dept=? AND code_departement=?"
-            )
+            query = sale_file_query(f"dvf_snapshots WHERE {base_filter} AND dept=? AND code_departement=?")
             _copy_parquet(connection, query, target, [year, department, department])
             result["details"][str(department)] = relative
             result["files"].append(relative)

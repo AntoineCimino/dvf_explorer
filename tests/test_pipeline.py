@@ -5,7 +5,6 @@ import duckdb
 
 from src.main import main
 from src.exports import generate_year_exports
-from src.keys import mutation_key
 from src.parse import create_view
 
 
@@ -83,15 +82,12 @@ def test_year_export_contract_contains_source_attribution_and_department_details
     assert kpis["national"][0]["transaction_count"] == 1
     detail_path = exports / manifest["departments"]["75"]["details"]["2024"]
     result_row = duckdb.connect().execute(
-        "SELECT mutation_key, latitude, status FROM read_parquet(?)", [str(detail_path)],
+        "SELECT insee_code, no_plan, latitude, status FROM read_parquet(?)", [str(detail_path)],
     ).fetchone()
-    assert result_row[0]
-    assert result_row[0] == mutation_key({
-        "date_mutation": "2024-03-12", "insee_code": "75056", "no_disposition": "1",
-        "code_departement": "75", "prefixe_section": "000", "section": "AB",
-        "no_plan": "0123",
-    })
-    assert result_row[1:] == (None, None)
+    assert result_row == ("75056", "0123", None, None)
+    # Half of the weight of the file, for links older than the grouping of sales: the page works it out for them.
+    columns = [row[0] for row in duckdb.connect().execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(detail_path)]).fetchall()]
+    assert "mutation_key" not in columns
     assert result["files"][-1] == "manifest.json"
 
 

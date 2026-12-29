@@ -20,6 +20,8 @@ never points to files that are still being transferred. It contains:
 - `contract_version`, `generated_at`, and the `source` attribution object;
 - `kpis` and `search_index`, immutable JSON index files mapping years to
   compressed JSON bundles;
+- `places`, the list of every commune and section, and `trends[code]`, the indicators of
+  a department, both over every year;
 - `departments[code].details[year]`, pointing to the currently published
   department Parquet file for that year;
 - `snapshots[year]`, describing the current source version, SHA-256, raw
@@ -39,13 +41,22 @@ never points to files that are still being transferred. It contains:
 - `sources/<year>/version=<n>/<source-name>.txt.gz`: deterministic gzip of the
   exact source TXT bytes; decompressing it reproduces the source file.
 - `details/<year>/version=<n>/<department>.parquet`: typed transaction rows for
-  that source version, partitioned by department. Previous versions remain
-  available.
+  that source version, partitioned by department, the rows of one parcel together. Previous
+  versions remain available. Files published before 2026-12-28 also held `mutation_key`, more than
+  half of their weight; the site computes it for the links that use it (`MUTATION_KEY_SQL`) and
+  reads both layouts. `rebuild-site-files` rewrites the current files at the same path, after
+  checking that every row is unchanged.
 - `history/<year>/versions=<old>-<new>.parquet`: changed rows and old/new
   values; unchanged rows are represented by the retained source snapshots and
   an unchanged count in the refresh summary.
 - `kpis/<year>.json.gz` and `search/<year>.json.gz`: year-level indicators and
   place search indexes. The browser fetch layer decompresses these gzip bundles.
+- `search/places.json.gz`: `communes[]`, one entry per commune of any year with its latest name and
+  postcode, and `sections`, its cadastral sections grouped by postcode (`""` when unknown).
+- `kpis/departments/<department>.json.gz`: `communes` and `national`, the rows of every
+  `kpis/<year>.json.gz` for the communes of the department and for the country.
+  These two kinds of files are rebuilt from the yearly ones each time a year is published, and are
+  overwritten in place just before the manifest.
 - `geography/sources/<year>/version=<n>/<source-name>.csv.gz`: original public
   DVF geolocation publication, retained byte-for-byte.
 - `geography/<year>/version=<n>/<department>.parquet`: unique parcel and
