@@ -78,6 +78,17 @@ export const SALE_FIELD_LABELS = [
 /** Identifies one source row. Links shared before sales were grouped use it: do not change it. */
 export const SOURCE_ROW_KEY_SQL = `sha256(to_json(struct_pack(${SALE_FIELD_LABELS.map(([key]) => `${key} := ${key}`).join(", ")})))`;
 
+/**
+ * Identifies the parcel of a deed. The first links to a sale used it, and the published files held it, for half of
+ * their weight: it is worked out for these links only. The same text as those files had, to the letter: do not change it.
+ */
+const keyPart = (column: string) => {
+  const value = `lower(regexp_replace(nfc_normalize(trim(coalesce(CAST(${column} AS VARCHAR), ''))), '\\s+', ' ', 'g'))`;
+  const decimal = `CAST(try_cast(replace(${value}, ',', '.') AS DECIMAL(38,10)) AS VARCHAR)`;
+  return `CASE WHEN regexp_full_match(${value}, '-?[0-9]+([,.][0-9]+)?') THEN regexp_replace(regexp_replace(${decimal}, '0+$', ''), '\\.$', '') ELSE ${value} END`;
+};
+export const MUTATION_KEY_SQL = `sha256(concat('["', concat_ws('","', ${["date_mutation", "insee_code", "no_disposition", "code_departement", "prefixe_section", "section", "no_plan"].map(keyPart).join(", ")}), '"]'))`;
+
 // Without a price, only rows of the same address and parcel are put together.
 const NO_PRICE_SQL = "CASE WHEN valeur_fonciere IS NULL THEN concat_ws(' ', no_voie, voie, section, no_plan) END";
 const GROUP_SQL = `date_mutation, nature_mutation, valeur_fonciere, insee_code, ${NO_PRICE_SQL}`;
@@ -509,7 +520,7 @@ export function rowsSql(source: string, geography: string, conditions: Condition
        FROM sale LEFT JOIN (${positionsSql(geography, "SELECT parcel_key FROM sale")}) AS geo USING (parcel_key)`
     : sales;
   // The export skips the row key: hashing and sorting every row is slow and it is not written.
-  return withRowKey ? `SELECT *, ${SOURCE_ROW_KEY_SQL} AS source_row_key FROM (${joined}) ORDER BY sale_key, source_row_key`
+  return withRowKey ? `SELECT *, ${SOURCE_ROW_KEY_SQL} AS source_row_key, ${MUTATION_KEY_SQL} AS mutation_key FROM (${joined}) ORDER BY sale_key, source_row_key`
     : `${joined} ORDER BY sale_key`;
 }
 
@@ -519,7 +530,7 @@ export function rowsSql(source: string, geography: string, conditions: Condition
  */
 export const linkedSaleSql = (source: string, conditions: Conditions, wanted: string, older = false) =>
   `SELECT ${SALE_KEY_SQL} AS sale_key, insee_code, CAST(date_mutation AS VARCHAR) AS day FROM ${source} ${where([...conditions.sale,
-    `'${wanted.replaceAll("'", "''")}' IN (${SALE_KEY_SQL}${older ? `, ${SOURCE_ROW_KEY_SQL}, mutation_key` : ""})`])} ORDER BY sale_key LIMIT 1`;
+    `'${wanted.replaceAll("'", "''")}' IN (${SALE_KEY_SQL}${older ? `, ${SOURCE_ROW_KEY_SQL}, ${MUTATION_KEY_SQL}` : ""})`])} ORDER BY sale_key LIMIT 1`;
 
 /* ---------- The history of a parcel and of an address ---------- */
 

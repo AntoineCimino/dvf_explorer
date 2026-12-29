@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { addressCondition, atAddressCondition, buildConditions, EMPTY_FILTERS } from "../src/filters.ts";
 import { lotsOn, mainParcel, priceChanges, sameProperty } from "../src/history.ts";
 import {
-  HISTORY_SALES, MAP_PINS, SALE_FIELD_LABELS, SORTS, addressSalesSql, figuresSql, groupSales, linkedSaleSql, metresBetween, nearCommunes, nearCondition, nearParcelsSql, pagePins, pageRowsSql,
+  HISTORY_SALES, MAP_PINS, MUTATION_KEY_SQL, SALE_FIELD_LABELS, SORTS, addressSalesSql, figuresSql, groupSales, linkedSaleSql, metresBetween, nearCommunes, nearCondition, nearParcelsSql, pagePins, pageRowsSql,
   pageSql, parcelKey, parcelSalesSql, pinsSql, positionsSql, rowsSql, saleKind, toFigures, toPins, toYearly, yearlyFiguresSql, type Conditions, type Kind, type PageKey, type Row, type Sale, type SortColumn,
 } from "../src/sales.ts";
 
@@ -273,8 +274,18 @@ test("a link to a sale is looked up by the key of the sale first, then by the ke
   const [key] = listed().keys;
   assert.deepEqual(run<PageKey>(linkedSaleSql("town", conditions(), key.sale_key)).map((row) => [row.sale_key, row.insee_code, row.day]), [[key.sale_key, "01427", key.day]]);
   assert.deepEqual(run<PageKey>(linkedSaleSql("town", conditions({ sale: ["valeur_fonciere > 9000000"] }), key.sale_key)), []);
-  assert.doesNotMatch(linkedSaleSql("town", conditions(), "abc"), /mutation_key/);
-  assert.match(linkedSaleSql("town", conditions(), "abc", true), /mutation_key\)/);
+  assert.ok(!linkedSaleSql("town", conditions(), "abc").includes(MUTATION_KEY_SQL));
+  assert.ok(linkedSaleSql("town", conditions(), "abc", true).includes(MUTATION_KEY_SQL));
+});
+
+test("the key of the first links is worked out as the published files had it", () => {
+  // The seven values as the export wrote them: numbers without their zeros, text in lower case, nothing for a missing one.
+  const written = JSON.stringify(["2024-03-12", "75056", "1", "75", "0", "ab", "123"]);
+  const row = "SELECT DATE '2024-03-12' AS date_mutation, '75056' AS insee_code, '000001' AS no_disposition, '75' AS code_departement, '000' AS prefixe_section, ' AB ' AS section, '0123' AS no_plan";
+  const [found] = run<{ key: string }>(`SELECT ${MUTATION_KEY_SQL} AS key FROM (${row})`);
+  assert.equal(found.key, createHash("sha256").update(written).digest("hex"));
+  const [missing] = run<{ key: string }>(`SELECT ${MUTATION_KEY_SQL} AS key FROM (${row.replace("'000' AS prefixe", "NULL AS prefixe")})`);
+  assert.equal(missing.key, createHash("sha256").update(written.replace('"0"', '""')).digest("hex"));
 });
 
 test("around an address, reading only the communes of the parcels finds the same sales", () => {

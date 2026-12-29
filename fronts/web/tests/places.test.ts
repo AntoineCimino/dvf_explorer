@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchPlaces, namesAnAddress } from "../src/places.ts";
+import { listPlaces, matchPlaces } from "../src/places.ts";
 import type { Place } from "../src/published.ts";
 
 const commune = (label: string, insee_code: string, code_postal: string): Place =>
@@ -85,12 +85,15 @@ test("a commune is found by any of its postcodes, before its sections", () => {
   assert.deepEqual(matchPlaces(twice, "saint denis 93").map((item) => item.label), ["SAINT-DENIS", "SAINT-DENIS · section AB"]);
 });
 
-test("a street or a numbered address is not looked up as the name of a place", () => {
-  for (const text of ["12 rue de la Paix", "rue Sainte-Catherine Bordeaux", "Cours de l’Argonne", "avenue Thiers, Bordeaux", "bd Voltaire Paris"]) {
-    assert.equal(namesAnAddress(text), true, text);
-  }
-  // "Rue" (Somme) and "Cours" (Rhône) are communes: one word alone is a name.
-  for (const text of ["Bordeaux", "Guéret 23000", "Rue", "Cours", "Saint-Denis", "33000", "Paris 11", "La Rue-Saint-Pierre"]) {
-    assert.equal(namesAnAddress(text), false, text);
-  }
+test("the published list gives the communes, then their sections, each with its postcode", () => {
+  const listed = listPlaces([
+    { insee_code: "33063", label: "BORDEAUX", department: "33", code_postal: "33000", sections: { "33800": ["BY"], "33000": ["AB", "DC"], "": ["ZZ"] } },
+    { insee_code: "23096", label: "GUERET", department: "23", code_postal: "23000", sections: {} },
+  ]);
+  assert.deepEqual(listed.map((item) => `${item.kind} ${item.label} ${item.code_postal}`), [
+    "commune BORDEAUX 33000", "commune GUERET 23000",
+    "section BORDEAUX · section AB 33000", "section BORDEAUX · section BY 33800", "section BORDEAUX · section DC 33000", "section BORDEAUX · section ZZ ",
+  ]);
+  assert.deepEqual(listed[3], { label: "BORDEAUX · section BY", kind: "section", insee_code: "33063", department: "33", code_postal: "33800", section: "BY" });
+  assert.deepEqual(matchPlaces(listed, "33800").map((item) => item.label), ["BORDEAUX", "BORDEAUX · section BY"]);
 });

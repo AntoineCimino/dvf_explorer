@@ -11,7 +11,7 @@ import { lotsOn, mainParcel } from "./history.ts";
 import { Icon } from "./icons.tsx";
 import { Indicators } from "./indicators.tsx";
 import { Method } from "./method.tsx";
-import { matchPlaces, namesAnAddress } from "./places.ts";
+import { listPlaces, matchPlaces, type ListedCommune } from "./places.ts";
 import { NOT_PUBLISHED, fetchJson, firstDay, firstPositionDay, positionsSince, publishedPeriod, salesSince, yearLabel, type ExportData, type Kpi, type Manifest, type Place } from "./published.ts";
 import { Empty, ListSkeleton, SelectionFigures, SortSelect, ViewSwitch } from "./results.tsx";
 import { SaleMap, type MapSales } from "./sale-map.tsx";
@@ -24,14 +24,15 @@ import { SearchBox, type Suggestion } from "./search-box.tsx";
 import { chooseTheme, deviceTheme, storedTheme, type Theme } from "./theme.ts";
 import { Boundary, ErrorNote, Note, Select, Sheet, useWide } from "./ui.tsx";
 import { chosenYear, defaultYear, readLink, writeLink, type LinkedPlace, type ResultsView, type Tab } from "./url-state.ts";
-import { namedCommunes, namedPlaces, neededYears, RECENT_YEARS } from "./year-files.ts";
+import { namedCommunes } from "./year-files.ts";
 
 const BASE = import.meta.env.BASE_URL;
 const DATA = `${BASE}data`;
+// The portal is the root of the host that serves this page under /dvf/; on a hostname of its own there is none.
+const BEHIND_PORTAL = window.location.pathname.startsWith("/dvf/");
 const DVF_SOURCE = "https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres";
 const POSITIONS_SOURCE = "https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres-geolocalisees";
 const EXPORT_LIMIT = 100_000;
-const TYPING_PAUSE = 600; // Milliseconds without a key before the older lists of places are read.
 const EXAMPLES = ["Bordeaux", "69003", "66 cours de l’Argonne, Bordeaux"];
 const SEARCH_FAILED = "La recherche n’a pas abouti. Vérifiez votre connexion, puis réessayez.";
 const PLACE_NOT_READ = "Le lieu de ce lien n’a pas pu être retrouvé : certaines données ne se sont pas chargées.";
@@ -121,8 +122,9 @@ export default function ExplorerClient() {
   const wide = useWide();
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [kpisByYear, setKpisByYear] = useState<Record<string, ExportData>>({});
-  const [placesByYear, setPlacesByYear] = useState<Record<string, Place[]>>({});
-  const [yearFilesError, setYearFilesError] = useState("");
+  const [trends, setTrends] = useState<Record<string, ExportData>>({}); // By department: every year of its communes.
+  const [placeList, setPlaceList] = useState<Place[] | null>(null); // Every place of every year. None until it is read.
+  const [failedFiles, setFailedFiles] = useState<string[]>([]); // The files whose last reading failed.
   const requestedFiles = useRef(new Set<string>());
   const [loadState, setLoadState] = useState<"loading" | "ready" | "empty" | "error">("loading");
   const [loadMessage, setLoadMessage] = useState("");
@@ -186,24 +188,26 @@ export default function ExplorerClient() {
   const availableYears = useMemo(() => Object.keys(manifest?.kpi_files ?? {}).sort((a, b) => Number(b) - Number(a)), [manifest]);
   // Without a chosen year, the one that suits what is shown: it follows the place and the tab. Empty until both the link and the published years are read.
   const year = manifest && urlHydrated ? chosen ?? defaultYear(availableYears, tab, Boolean(place) || placeRestorePending, place?.department ?? department) : "";
+  // A place shows its own years, which come in one file; the table of communes, those of the year shown.
+  const trend = place ? trends[place.department] : undefined;
   const kpis = useMemo<ExportData>(() => {
+    if (place) return trend ?? {};
     const bundles = Object.keys(kpisByYear).sort((a, b) => Number(b) - Number(a)).map((item) => kpisByYear[item]);
     return {
       national: bundles.flatMap((bundle) => bundle.national ?? []),
       communes: bundles.flatMap((bundle) => bundle.communes ?? []),
     };
-  }, [kpisByYear]);
-  const places = useMemo(() => {
-    const byKey = new Map<string, Place>(); // The most recent name wins.
-    for (const item of Object.keys(placesByYear).sort((a, b) => Number(a) - Number(b))) {
-      for (const entry of placesByYear[item]) byKey.set(placeKey(entry), entry);
-    }
-    return Array.from(byKey.values());
-  }, [placesByYear]);
-  const yearLoaded = year === "all" ? availableYears.every((item) => kpisByYear[item]) : Boolean(kpisByYear[year]);
-  const everyPlaceLoaded = availableYears.every((item) => placesByYear[item]);
-  const recentPlacesLoaded = Boolean(yearFilesError) || loadState === "error" || loadState === "empty"
-    || (availableYears.length > 0 && availableYears.slice(0, RECENT_YEARS).every((item) => placesByYear[item]));
+  }, [kpisByYear, place, trend]);
+  const places = useMemo(() => placeList ?? [], [placeList]);
+  const yearLoaded = place ? Boolean(trend) : year === "all" ? availableYears.every((item) => kpisByYear[item]) : Boolean(kpisByYear[year]);
+  // The figures the page shows now. A department that is not published is named all the same, to be told as a failure.
+  const figureFiles = useMemo(() => tab !== "kpis" ? [] : place ? [manifest?.trends?.[place.department] ?? `trends/${place.department}`]
+    : (year === "all" ? availableYears : [year]).map((item) => manifest?.kpi_files?.[item] ?? `kpis/${item}`), [availableYears, manifest, place, tab, year]);
+  const placesFailed = failedFiles.includes(manifest?.places ?? "places");
+  const figuresFailed = figureFiles.some((path) => failedFiles.includes(path));
+  const yearFilesError = placesFailed || figuresFailed ? "Certaines données n’ont pas pu être chargées. Rechargez la page pour réessayer." : "";
+  // Read, or known not to come: an address is then taken from its link, and a search answered without the list.
+  const placesSettled = placeList !== null || placesFailed || loadState === "error" || loadState === "empty";
   const cancelRequest = useCallback(() => { requestRef.current += 1; setQuerying(false); setReading(null); }, []);
   const cancelPin = useCallback(() => { pinRef.current += 1; setPinRead(null); }, []);
 
@@ -212,7 +216,7 @@ export default function ExplorerClient() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const link = readLink(window.location.search);
-      if (link.searched || link.place) warmEngine(); // Sales will be searched: the engine starts while the published files are read.
+      if (link.tab !== "kpis" && (link.searched || link.place)) warmEngine(); // Sales will be searched: the engine starts while the published files are read.
       setPlaceRestorePending(Boolean(link.place));
       if (link.department) setDepartment(link.department);
       setTab(link.tab);
@@ -307,8 +311,8 @@ export default function ExplorerClient() {
       }
       if (place) return;
       const section = wanted.section ?? undefined;
-      // The published place first: it knows its postal code. Once the recent lists are read, an address is taken from its link.
-      const fallback = listedPlace(places, wanted) ?? (recentPlacesLoaded ? placeOfLink(wanted, manifest) : undefined);
+      // The published place first: it knows its postal code. Once the list is read, an address is taken from its link.
+      const fallback = listedPlace(places, wanted) ?? (placesSettled ? placeOfLink(wanted, manifest) : undefined);
       if (fallback) {
         const restored = {
           ...fallback,
@@ -323,19 +327,19 @@ export default function ExplorerClient() {
         setQuery(placeName(restored.label));
         setPlaceRestorePending(false);
         setPlaceRestoreMessage("");
-      } else if (places.length && everyPlaceLoaded) {
+      } else if (placeList) {
         setPlaceRestorePending(false);
         setPlaceRestoreMessage(wanted.kind === "section"
           ? `La section ${section ?? "demandée"} n’existe pas dans les données publiées. Les ventes de la commune entière ne sont pas affichées à sa place.`
           : "La commune demandée n’existe pas dans les données publiées.");
-      } else if (yearFilesError) {
+      } else if (placesFailed) {
         // Not "does not exist": a file is missing. The address keeps the place, so that reloading finds it.
         setPlaceRestorePending(false);
         setPlaceRestoreMessage(PLACE_NOT_READ);
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [everyPlaceLoaded, manifest, navigationRevision, places, place, recentPlacesLoaded, yearFilesError]);
+  }, [manifest, navigationRevision, placeList, places, place, placesFailed, placesSettled]);
 
   /* ---------- Published files ---------- */
 
@@ -376,45 +380,29 @@ export default function ExplorerClient() {
 
   const matches = useMemo(() => matchPlaces(places, query), [places, query]);
 
-  // The name of the chosen place sits in the field: it is not a search for another one.
-  const typing = Boolean(query.trim()) && !(place && query === placeName(place.label));
-  // The place of a link is looked up in the recent lists first. The older ones (several megabytes each) are read
-  // only when it is not there, and cannot be taken from the link itself.
-  const linkedPlaceKnown = useMemo(() => {
-    if (!placeRestorePending) return true;
-    const wanted = readLink(window.location.search).place;
-    return !wanted || Boolean(listedPlace(places, wanted)) || Boolean(placeOfLink(wanted, manifest));
-    // The address of the page changes with back and forward: `navigationRevision` follows it.
-  }, [manifest, navigationRevision, placeRestorePending, places]); // eslint-disable-line react-hooks/exhaustive-deps
-  // The older lists weigh 25 MB: they are asked for when the visitor stops on a name with few answers, not for each
-  // text typed on the way to a longer one ("avenu", "Guéret 2").
-  const [pausedQuery, setPausedQuery] = useState("");
-  useEffect(() => {
-    const timer = window.setTimeout(() => setPausedQuery(query), TYPING_PAUSE);
-    return () => window.clearTimeout(timer);
-  }, [query]);
-  const everyPlaceNeeded = (typing && pausedQuery === query && !namesAnAddress(query) && matches.length < 8) || (placeRestorePending && recentPlacesLoaded && !place && !linkedPlaceKnown);
   useEffect(() => {
     if (!manifest || !year) return;
-    // The indicators are read when their tab is shown, not with the sales: they weigh more than the sales of a commune.
-    const needs = neededYears({ years: availableYears, year, indicators: tab === "kpis", hasPlace: Boolean(place), everyPlace: everyPlaceNeeded });
-    const read = async <T,>(path: string | undefined, save: (value: T) => void) => {
-      if (!path || requestedFiles.current.has(path)) return;
+    const read = async <T,>(path: string, save: (value: T) => void) => {
+      if (requestedFiles.current.has(path)) return;
       requestedFiles.current.add(path);
       try {
         save(await fetchJson<T>(`${DATA}/${path}`));
-      } catch {
+        setFailedFiles((current) => current.includes(path) ? current.filter((item) => item !== path) : current);
+      } catch (error) {
+        console.error(error);
         requestedFiles.current.delete(path); // The next choice of year or place tries again.
-        setYearFilesError("Certaines années n’ont pas pu être chargées. Rechargez la page pour réessayer.");
+        setFailedFiles((current) => current.includes(path) ? current : [...current, path]);
       }
     };
-    for (const item of needs.kpis) {
-      void read<ExportData>(manifest.kpi_files?.[item], (value) => setKpisByYear((current) => ({ ...current, [item]: { ...value, communes: namedCommunes(value.communes) } })));
-    }
-    for (const item of needs.places) {
-      void read<{ places?: Place[] }>(manifest.search_files?.[item], (value) => setPlacesByYear((current) => ({ ...current, [item]: namedPlaces(value.places) })));
-    }
-  }, [availableYears, everyPlaceNeeded, manifest, place, tab, year]);
+    const named = (value: ExportData): ExportData => ({ ...value, communes: namedCommunes(value.communes) });
+    void read<{ communes: ListedCommune[] }>(manifest.places ?? "places", (value) => setPlaceList(listPlaces(value.communes)));
+    // The indicators are read when their tab is shown, not with the sales.
+    if (tab !== "kpis" || placeRestorePending) return;
+    figureFiles.forEach((path, index) => void read<ExportData>(path, (value) => {
+      if (place) setTrends((current) => ({ ...current, [place.department]: named(value) }));
+      else setKpisByYear((current) => ({ ...current, [year === "all" ? availableYears[index] : year]: named(value) }));
+    }));
+  }, [availableYears, figureFiles, manifest, place, placeRestorePending, tab, year]);
 
   /* ---------- The search for sales ---------- */
 
@@ -825,7 +813,7 @@ export default function ExplorerClient() {
   /* ---------- Places ---------- */
 
   useEffect(() => {
-    if (!searchWaiting || !recentPlacesLoaded) return;
+    if (!searchWaiting || !placesSettled) return;
     const timer = window.setTimeout(() => { setSearchWaiting(false); void searchAddress(); }, 0);
     return () => window.clearTimeout(timer);
   });
@@ -833,7 +821,7 @@ export default function ExplorerClient() {
   async function searchAddress() {
     const text = query.trim();
     if (!text) return;
-    if (!recentPlacesLoaded) {
+    if (!placesSettled) {
       setSearchWaiting(true); // Sent before the list of communes arrived: answer as soon as it is there.
       return;
     }
@@ -992,7 +980,7 @@ export default function ExplorerClient() {
     setResultCount(null);
   }
 
-  /** The commune of a row of figures. Built from the row when the list of places does not hold it: a year not read yet, or a commune published without its name. */
+  /** The commune of a row of figures. Built from the row when the list of places does not hold it: not read yet, or a commune published without its name. */
   const communeOf = (row: Kpi): Place => places.find((item) => item.kind === "commune" && item.insee_code === row.insee_code)
     ?? { label: row.commune, kind: "commune", insee_code: row.insee_code, department: row.department, code_postal: row.code_postal };
 
@@ -1020,7 +1008,7 @@ export default function ExplorerClient() {
     setPlaceRestoreMessage(""); // The visitor searches what is shown: the place of the link is given up.
     if (place?.address && !next.radius && next.address !== place.address) {
       // The text is no longer the address chosen in the search bar: the place is its commune, searched for that text.
-      // A commune absent from the lists read so far is named from the address: the address service writes it after the postal code.
+      // A commune the list does not hold, or not yet, is named from the address: the address service writes it after the postal code.
       const commune = places.find((item) => item.kind === "commune" && item.insee_code === place.insee_code)
         ?? { ...place, label: /^.*\b\d{5}\s+(\S.*)$/.exec(place.label)?.[1].trim() || `Commune ${place.insee_code}`, address: undefined, latitude: undefined, longitude: undefined };
       setPlace(commune);
@@ -1375,9 +1363,16 @@ export default function ExplorerClient() {
     <div className="flex min-h-dvh flex-col">
       <header className="no-print border-b border-line bg-bg lg:sticky lg:top-0 lg:z-40">
         <div className="mx-auto flex max-w-[96rem] flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2 lg:h-14 lg:flex-nowrap lg:px-8 lg:py-0">
+          {BEHIND_PORTAL && (
+            <a href="/" aria-label="Retour au portail" className="-my-1 inline-flex min-h-11 min-w-11 items-center justify-center gap-2 text-ink-2 hover:text-ink hover:underline max-sm:-ml-3 max-sm:-mr-4">
+              <Icon name="chevron-left" size={20} className="sm:hidden" />
+              <span className="max-sm:hidden">Portail</span>
+              <Icon name="chevron-right" size={14} className="max-sm:hidden" />
+            </a>
+          )}
           <a href={BASE} onClick={home} className="text-md font-semibold tracking-tight">DVF Explorer</a>
           {tab !== "home" && <div className="order-last flex w-full lg:order-none lg:w-auto lg:max-w-2xl lg:flex-1">{searchBox(false)}</div>}
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex items-center gap-1 max-sm:-mr-3">
             <button type="button" className="btn btn-quiet" onClick={() => setMethodOpen(true)}>Méthode et limites</button>
             <button type="button" className="btn btn-quiet btn-icon" onClick={switchTheme} aria-label={theme === "dark" ? "Passer au thème clair" : "Passer au thème sombre"}>
               <Icon name={theme === "dark" ? "sun" : "moon"} />
@@ -1457,7 +1452,7 @@ export default function ExplorerClient() {
             <div role="tabpanel" id="tab-panel" aria-labelledby={`tab-${tab}`}>
               {tab === "kpis" ? (
                 <Indicators year={year} period={(item) => publishedPeriod(manifest, item)} national={national} loading={ready && !yearLoaded}
-                  place={place} placeTitle={placeTitle} history={placeHistory} historyPending={!yearFilesError && !availableYears.every((item) => kpisByYear[item])}
+                  place={place} placeTitle={placeTitle} history={placeHistory} historyPending={!figuresFailed && !trend} historyFailed={figuresFailed && !trend}
                   rows={communeRows}
                   onOpenPlace={(row) => choosePlace(communeOf(row), "kpis")}
                   onSales={(row, forYear) => {

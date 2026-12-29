@@ -72,7 +72,7 @@ export function validateFilters(filters: Filters) {
 /** "Cours de l’Argonne" → "COURS DE L ARGONNE": how DVF writes street names. */
 export const plainText = (value: string) => value.normalize("NFD").replace(/\p{M}/gu, "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
 
-export const STREET_WORDS = new Set(Object.entries(STREET_TYPES).flatMap(([short, long]) => [short, plainText(long)]));
+const STREET_WORDS = new Set(Object.entries(STREET_TYPES).flatMap(([short, long]) => [short, plainText(long)]));
 const REPEATS = new Set(["B", "BIS", "T", "TER", "Q", "QUATER"]);
 const STREET_SQL = "regexp_replace(upper(strip_accents(coalesce(voie, ''))), '[^A-Z0-9]+', ' ', 'g')";
 

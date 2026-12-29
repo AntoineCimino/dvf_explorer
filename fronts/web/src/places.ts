@@ -1,6 +1,20 @@
 /** Finding a place of the published lists from what a visitor types. */
-import { STREET_WORDS, plainText } from "./filters.ts";
+import { plainText } from "./filters.ts";
 import type { Place } from "./published.ts";
+
+/** A commune of the published list: its cadastral sections are given by postcode, "" when none is known. */
+export type ListedCommune = { insee_code: string; label: string; department: string; code_postal: string; sections: Record<string, string[]> };
+
+/** The places a visitor can search: the communes, then their sections, both in the order of the names. */
+export function listPlaces(communes: ListedCommune[]): Place[] {
+  const all = communes.map(({ insee_code, label, department, code_postal }): Place => ({ label, kind: "commune", insee_code, department, code_postal }));
+  for (const { insee_code, label, department, sections } of communes) {
+    const named = Object.entries(sections).flatMap(([code_postal, names]) => names.map((section) => ({ section, code_postal })));
+    named.sort((left, right) => left.section < right.section ? -1 : 1);
+    for (const { section, code_postal } of named) all.push({ label: `${label} · section ${section}`, kind: "section", insee_code, department, code_postal, section });
+  }
+  return all;
+}
 
 /** "7", "07", "7e", "7ème", "1er": the number of an arrondissement. */
 const NUMBER = /^0*(\d{1,2})(?:ER|ERE|E|EME)?$/;
@@ -68,13 +82,4 @@ export function matchPlaces(places: Place[], text: string, limit = 8): Place[] {
   // arrondissement of Paris shares.
   const arrondissement = code.length <= 2 && found.some(([, item]) => item.kind === "commune");
   return (arrondissement ? found : [...found, ...coded]).sort((left, right) => left[0] - right[0]).slice(0, limit).map(([, item]) => item);
-}
-
-/**
- * "12 rue de la Paix" or "rue de la Paix, Paris": an address. The address service answers it, and the older lists
- * of places (about 2 MB a year) are not read to look for it.
- */
-export function namesAnAddress(text: string) {
-  const words = plainText(text).split(" ").filter(Boolean);
-  return /\d\s+\D/.test(text) || (words.length > 1 && STREET_WORDS.has(words[0]));
 }

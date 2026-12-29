@@ -96,7 +96,7 @@ function TrendChart({ rows, period, label }: { rows: Kpi[]; period: (year: numbe
   );
 }
 
-export function Indicators({ year, period, national, loading, place, placeTitle, history, historyPending, rows, onOpenPlace, onSales, onAllCommunes, onMethod }: {
+export function Indicators({ year, period, national, loading, place, placeTitle, history, historyPending, historyFailed, rows, onOpenPlace, onSales, onAllCommunes, onMethod }: {
   year: string; // A year, or "all".
   period: (year: number) => string;
   national: Kpi | undefined;
@@ -105,6 +105,7 @@ export function Indicators({ year, period, national, loading, place, placeTitle,
   placeTitle: string;
   history: Kpi[]; // The commune of the place, year by year.
   historyPending: boolean;
+  historyFailed: boolean;
   rows: Kpi[]; // The communes of the year, when no place is chosen.
   onOpenPlace: (row: Kpi) => void;
   onSales: (row: Kpi | null, year: number | null) => void; // No row: the place shown.
@@ -198,7 +199,7 @@ export function Indicators({ year, period, national, loading, place, placeTitle,
               </table>
             </div>
             {historyPending && <p className="mt-2 text-sm text-ink-2" aria-live="polite">Lecture des autres années…</p>}
-          </> : <p className="mt-4 text-ink-2" aria-live="polite">{historyPending ? "Lecture des chiffres de la commune…" : "Aucun chiffre n’est publié pour cette commune."}</p>}
+          </> : <p className="mt-4 text-ink-2" aria-live="polite">{historyPending ? "Lecture des chiffres de la commune…" : historyFailed ? "Les chiffres de cette commune n’ont pas pu être chargés." : "Aucun chiffre n’est publié pour cette commune."}</p>}
         </section>
       ) : (
         <section aria-labelledby="communes-title" className="border-t border-line py-5">

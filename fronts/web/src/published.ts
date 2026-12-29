@@ -36,7 +36,8 @@ export type Manifest = {
   search_index: string;
   departments: Record<string, { details: string | Record<string, string>; sections?: string }>;
   kpi_files?: Record<string, string>;
-  search_files?: Record<string, string>;
+  places?: string; // Every commune and section of every year, in one file.
+  trends?: Record<string, string>; // By department: the figures of its communes, and of the country, for every year.
   snapshots?: Record<string, { version: number; source_name?: string; details: Record<string, string> }>;
   geography?: Record<string, {
     version: number;
