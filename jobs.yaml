@@ -1,7 +1,8 @@
 version: 1
 jobs:
-  - id: dvf-explorer-weekly-sync@dvf_explorer
-    name: DVF weekly data.gouv sync
+  - id: dvf-update-sales@dvf_explorer
+    aliases: [dvf-explorer-weekly-sync]
+    name: DVF · Mettre à jour les ventes
     description: "Checks data.gouv.fr for a new version of the property-sales files (DVF) and records every added, changed or removed row in the history database."
     location: vps
     # Today the VPS probe supplies the digest row from the run receipt (docs/run_summary.md). The run also
