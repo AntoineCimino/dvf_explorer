@@ -5,9 +5,19 @@ Agent instructions for the dvf_explorer project. Monorepo root `CLAUDE.md` (when
 ## Commands
 
 ```bash
-python -m src.main --help
-pytest tests/ -v
+make run     # CLI help
+make test    # DVF tests (tests/ only)
 ```
+
+Both use `.venv/bin/python` when it exists, else `python3` (override with
+`make test PYTHON=...`). That interpreter needs `requirements.txt` and
+`pytest`, which the file does not list. Do not run a bare `pytest`: from this
+directory it also collects `dpe/tests`, whose `tests` package name clashes with
+the DVF one: all the DVF test files then fail to import.
+
+`make test` leaves out `dpe/` on purpose: it needs `dpe/requirements.txt`
+(GeoAlchemy2 and others), installed in a separate environment. Run its tests
+from `dpe/` as `dpe/README.md` describes.
 
 ## Backlog
 
